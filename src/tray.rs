@@ -107,8 +107,6 @@ impl ksni::Tray for Applet {
 #[cfg(target_os = "linux")]
 pub fn install(quit: impl Fn() + Send + Sync + 'static) -> Option<Tray> {
     use ksni::blocking::TrayMethods;
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        return None;
-    }
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
     Applet(Box::new(quit)).spawn().ok()
 }
