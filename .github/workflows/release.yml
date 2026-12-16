@@ -10,9 +10,16 @@ on:
 permissions:
   contents: read
 
+env:
+  LINUX_BUILD_DEPS: >-
+    pkg-config clang libclang-dev libpipewire-0.3-dev libgbm-dev libegl1-mesa-dev
+    libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev
+    libxcb-shm0-dev libxcb-xfixes0-dev libxcb-shape0-dev libx11-xcb-dev libxrandr-dev
+    libxi-dev libxcursor-dev libxinerama-dev
+
 jobs:
   check:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +37,11 @@ jobs:
             grep -Fx "version = \"$version\"" "$manifest"
           done
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+      - name: 安装 Linux 图形开发库
+        run: |
+          read -r -a packages <<< "$LINUX_BUILD_DEPS"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - name: 检查格式、接口与单元测试
         run: |
           rustup update stable --no-self-update
@@ -47,7 +59,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-15-intel
             platform: darwin-universal
           - runner: windows-2022
             platform: win32-x64
@@ -74,8 +86,9 @@ jobs:
       - name: 安装 Debian 12 图形开发库
         if: runner.os == 'Linux'
         run: |
+          read -r -a packages <<< "$LINUX_BUILD_DEPS"
           apt-get update
-          apt-get install -y --no-install-recommends pkg-config clang libclang-dev libpipewire-0.3-dev libgbm-dev libegl1-mesa-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-shape0-dev libx11-xcb-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev
+          apt-get install -y --no-install-recommends "${packages[@]}"
       - name: 准备 Rust 工具链
         if: runner.os != 'Linux'
         run: |
