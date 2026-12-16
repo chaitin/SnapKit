@@ -1,0 +1,53 @@
+# SnapKit 0.3.2 · SDK 接入
+
+新应用使用进程内库，不安装 CLI、Agent 或独立应用。下面的安装命令在**消费项目**执行。可从 GitHub Releases 下载版本包，或按[构建指南](build.md)生成匹配平台的包。详见[架构和错误语义](architecture.md)。
+
+## Electron / Node.js
+
+~~~sh
+gh release download v0.3.2 -R chaitin/SnapKit -p 'chaitin-snapkit-0.3.2.tgz'
+npm install ./chaitin-snapkit-0.3.2.tgz
+~~~
+
+从 Electron 主进程引用，等 app.whenReady() 后再初始化。默认返回选区 PNG Buffer；clipboard 和 file 模式正常交付返回 true；文件模式要求绝对路径且不覆盖。null 表示取消、另存、钉图或已由宿主动作处理，不能据此自动重试。取消当前句柄用 snapkit.cancel() 或 AbortSignal。不要从渲染进程直接暴露原生模块、任意路径或命令。
+
+~~~js
+import { snapkit } from '@chaitin/snapkit'
+await snapkit.init()
+const png = await snapkit.capture({ output: 'png' })
+~~~
+
+### 手工验收
+
+工具栏按次配置：不传参数时保留平台支持的内置功能。传 `features: { pin: false }` 可单独隐藏钉图；翻译、OCR 和分享只在提供对应的 actions 回调后出现。使用示例封装时可在创建 provider 时传入配置，例如 `createScreenshotProvider({ ocr }, { pin: false })`。请分别验收未接入、仅接入一项和正在编辑文字时的工具栏。
+
+- 安装本地包后，复制 [demo.cjs](../examples/electron/demo.cjs) 到 Electron 项目根目录，执行 `./node_modules/.bin/electron demo.cjs`。确认开始后才读屏。Esc 取消，确认后只显示图片尺寸。
+- 主进程封装见 [embedded.mjs](../examples/electron/embedded.mjs)，包含预热、复制、返回 PNG 和退出清理。宿主自行注册快捷键。打包时按[包说明](../packages/snapkit/README.md)配置 external、asarUnpack 和签名。
+- 不要同时开启旧 CLI 适配器和 SDK。切换实现时先结束进行中的截图，不能自动重放请求。
+
+## Rust
+
+使用 Git 标签固定版本：
+
+~~~toml
+[dependencies]
+snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.3.2" }
+~~~
+
+或下载本地源码包：
+
+~~~sh
+gh release download v0.3.2 -R chaitin/SnapKit -p 'snapkit-0.3.2.crate'
+tar -xzf snapkit-0.3.2.crate
+~~~
+
+把解压目录放在消费项目旁边并添加下面的依赖，或直接指向 SnapKit 仓库根目录。[library.rs](../examples/library.rs) 适合没有现成 GUI 循环的程序。macOS 从主线程提交请求，已有 Cocoa 循环时使用 kit.start() 后交给工作线程调用 wait()，不要在 UI 主线程阻塞。Windows 和 Linux 使用进程内专用窗口线程；已使用同一份 winit 事件循环的宿主可能无法创建第二个循环，不应直接假定可以共存。
+
+~~~toml
+[dependencies]
+snapkit = { path = "../snapkit-0.3.2" }
+~~~
+
+## 验证边界（历史记录，不是当前包的验收结果）
+
+已从 tarball 在 Linux ARM64 和 x64 的独立 Node 项目安装，在虚拟桌面验证截图窗口 PID、PNG、剪贴板、标注、文件不覆盖、取消及并发。Electron 43.2.0 的 Node 运行时也通过了同一组交互。完整 Electron GUI 在隔离容器启动时受系统命名空间限制，尚未完成主进程真机验收。不要为此关闭沙箱。macOS 和 Windows 验证了构建及原生模块格式，真实桌面授权、输入法、Wayland 和正式打包签名需在宿主环境验收。库模式下，录屏权限属于各宿主，不共享授权。

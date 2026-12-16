@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>SnapKitAgent</string>
+    <key>CFBundleName</key><string>SnapKit</string>
+    <key>CFBundleDisplayName</key><string>SnapKit</string>
+    <key>CFBundleIdentifier</key><string>com.chaitin.snapkit</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>5</string>
+    <key>CFBundleShortVersionString</key><string>0.3.2</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSScreenCaptureUsageDescription</key><string>仅在你发起截图时读取屏幕，确认后才复制选区或返回给发起应用。</string>
+</dict>
+</plist>

@@ -1,0 +1,92 @@
+// 独立的 AppKit 回归测试。仅发送本窗口事件，使用合成像素，不抓屏。
+#import "../macos/panel.m"
+#include <assert.h>
+
+static NSMutableString *received;
+static BOOL composed;
+void sk_input(uint64_t serial, size_t slot, int kind, double x, double y, const char *text) {
+    if (kind == Text) [received setString:[NSString stringWithUTF8String:text]];
+    if (kind == Preedit) composed=YES;
+}
+static void drain(void) {
+    for (int n=0; n<6; n++) sk_drain();
+}
+int main(void) { @autoreleasepool {
+    // 必须走组件的启动路径，不能由测试替它准备键盘焦点。
+    void *bootstrap = sk_layer();
+    sk_release(bootstrap);
+    NSScreen *screen=NSScreen.mainScreen;
+    assert(screen);
+    uint32_t display=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    received=[NSMutableString string];
+    void *layer=NULL;
+    void *raw=sk_create(1,0,display,&layer);
+    NSPanel *panel=(__bridge NSPanel *)raw;
+    [panel setFrame:NSMakeRect(120,120,360,180) display:NO];
+    SnapKitMetalView *view=(SnapKitMetalView *)panel.contentView;
+    sk_show(raw,true);
+    for (int i=0; i<30 && NSApp.keyWindow!=panel; i++) drain();
+    assert(NSApp.isActive && NSApp.keyWindow==panel);
+    [panel makeFirstResponder:nil];
+    sk_ime(raw,true,100,100,600,320,16,false,0xff0000);
+    SnapKitTextEditor *editor=view.editor;
+    assert(editor && panel.firstResponder==editor && editor.inputContext);
+    NSEvent *key=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:panel.windowNumber
+        context:nil characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0];
+    [NSApp sendEvent:key];
+    drain();
+    if (editor.hasMarkedText) [editor insertText:@"a" replacementRange:NSMakeRange(NSNotFound,0)];
+    [editor insertText:@"b" replacementRange:NSMakeRange(NSNotFound,0)];
+    [editor setMarkedText:@"zhong" selectedRange:NSMakeRange(5,0) replacementRange:NSMakeRange(NSNotFound,0)];
+    drain();
+    assert(composed && editor.hasMarkedText && [received isEqualToString:@"ab"]);
+    [editor insertText:[[NSAttributedString alloc] initWithString:@"中"] replacementRange:NSMakeRange(NSNotFound,0)];
+    drain();
+    assert(!editor.hasMarkedText && [received isEqualToString:@"ab中"]);
+    int coverage[2]={0};
+    for(int bold=0;bold<2;bold++) {
+        sk_ime(raw,true,100,100,600,320,24,bold,0xff0000);
+        assert(editor.font.pointSize==24 && [editor.string isEqualToString:@"ab中"]);
+        uint32_t w=0,h=0;
+        assert(sk_draw_text(raw,"ab中",&w,&h,NULL));
+        uint8_t *data=calloc((size_t)w*h,4);
+        assert(sk_draw_text(raw,"ab中",&w,&h,data));
+        for(size_t i=0;i<(size_t)w*h;i++) coverage[bold]+=data[4*i+3];
+        free(data);
+    }
+    assert(coverage[0]>0 && coverage[1]>coverage[0]);
+    [editor deleteBackward:nil];
+    drain();
+    assert([received isEqualToString:@"ab"]);
+    NSString *prefix = [@"" stringByPaddingToLength:511 withString:@"字" startingAtIndex:0];
+    editor.string = [prefix stringByAppendingString:@"\n𠀀多"];
+    [editor syncText];
+    drain();
+    assert([editor.string isEqualToString:[prefix stringByAppendingString:@"𠀀"]]);
+    assert([received isEqualToString:editor.string]);
+    sk_ime(raw,false,0,0,0,0,0,false,0);
+    assert(panel.firstResponder==view && !view.editor);
+    sk_close(raw);
+    panel=nil;
+    view=nil;
+    assert(!sk_has_pins());
+    for(int i=0; i<3; i++) { @autoreleasepool {
+        uint8_t *data=malloc(640*360*4);
+        memset(data,238,640*360*4);
+        assert(sk_pin(display,120,120,640,360,data));
+        free(data);
+        drain();
+        SnapKitPin *pin=pins.anyObject;
+        assert(sk_has_pins() && pin.visible && pin.level==NSFloatingWindowLevel);
+        assert([pin.contentView isKindOfClass:NSImageView.class]);
+        NSBitmapImageRep *bitmap=(NSBitmapImageRep *)[(NSImageView *)pin.contentView image].representations.firstObject;
+        assert(bitmap.bitmapData[0]==238 && bitmap.pixelsWide==640);
+        [pin setContentSize:NSMakeSize(320,180)];
+        [pin performClose:nil];
+        drain();
+        assert(!sk_has_pins());
+    }}
+    puts("原生回归通过：焦点恢复、普通输入、中文预编辑与提交、关闭截图面板、钉图缩放和关闭三轮。");
+    return 0;
+}}

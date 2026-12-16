@@ -1,0 +1,13 @@
+{
+  "name": "@chaitin/snapkit",
+  "version": "0.3.2",
+  "description": "Electron 主进程和 Node.js 可直接引用的原生交互截图与标注库",
+  "main": "./index.cjs",
+  "types": "./index.d.ts",
+  "exports": {".": {"types": "./index.d.ts", "import": "./index.mjs", "require": "./index.cjs"}},
+  "files": ["index.cjs", "index.mjs", "index.d.ts", "native/*.node", "README.md"],
+  "engines": {"node": ">=18"},
+  "os": ["darwin", "win32", "linux"],
+  "cpu": ["x64", "arm64"],
+  "scripts": {"prepack": "node check-build.cjs"}
+}

@@ -1,0 +1,54 @@
+# Rust 工作区与本地发行目录；保留 Cargo.lock 供 --locked 构建使用
+/target/
+/dist/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Node / Electron 依赖、原生模块及构建记录
+node_modules/
+/packages/snapkit/native/
+/packages/snapkit/*.tgz
+/chaitin-snapkit-*.tgz
+/snapkit-*.crate
+*.node
+*.node.json
+*.tsbuildinfo
+coverage/
+*.log
+
+# 独立版安装包与调试符号
+SnapKit*.exe
+snapkit.exe
+snapkit-agent.exe
+SnapKit.app/
+SnapKit*.dmg
+snapkit_*.deb
+*.dSYM/
+*.pdb
+
+# 临时截图及联调预览，不屏蔽文档图片、示例图标和测试资产
+/sample.png
+/image.png
+/images/*-??????/
+/images/SnapKit-*.png
+
+# 本地环境配置与签名材料
+.env
+.env.*
+!.env.example
+!.env.sample
+*.p12
+*.pfx
+
+# 操作系统和编辑器
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+.idea/
+.vs/
+.vscode/*.local.json
+*.swp
+*.swo
+*~

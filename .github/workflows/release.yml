@@ -1,0 +1,177 @@
+name: 构建及发布 SnapKit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: 校验版本与标签
+        run: |
+          version=$(node -p 'require("./packages/snapkit/package.json").version')
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          for manifest in Cargo.toml crates/snapkit-napi/Cargo.toml; do
+            grep -Fx "version = \"$version\"" "$manifest"
+          done
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+      - name: 检查格式、接口与单元测试
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --all-features
+          node --test packages/snapkit/actions.test.cjs examples/electron/snapkit.test.mjs
+
+  native:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: darwin-universal
+          - runner: windows-2022
+            platform: win32-x64
+          - runner: ubuntu-24.04
+            platform: linux-x64
+            container: rust:1-bookworm
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            container: rust:1-bookworm
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: 安装 Debian 12 图形开发库
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends pkg-config clang libclang-dev libpipewire-0.3-dev libgbm-dev libegl1-mesa-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-shape0-dev libx11-xcb-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev
+      - name: 准备 Rust 工具链
+        if: runner.os != 'Linux'
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          if [[ "$RUNNER_OS" == macOS ]]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
+      - name: 定位 Windows SDK 资源编译器
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw '没有找到 Windows SDK 资源编译器' }
+          $rc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: 运行平台测试并验证原生模块
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SNAPKIT_NATIVE_DIR: target/staging/native
+        run: |
+          cargo test --locked --release --lib
+          node --test packages/snapkit/actions.test.cjs examples/electron/snapkit.test.mjs
+          sh scripts/build-node.sh
+          test -s "$SNAPKIT_NATIVE_DIR/snapkit-$PLATFORM.node.json"
+      - name: 打包 Windows 单文件示例
+        if: runner.os == 'Windows'
+        run: |
+          sh scripts/build-windows-test.sh
+          cp target/desktop/SnapKit-*-Windows-x64-Test.exe target/staging/
+      - name: 验证 Rust 源码包
+        if: runner.os == 'macOS'
+        run: |
+          cargo package --locked -p snapkit
+          cp target/package/snapkit-*.crate target/staging/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.platform }}
+          path: target/staging/
+          if-no-files-found: error
+          retention-days: 3
+
+  assemble:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: target/staging
+          merge-multiple: true
+      - name: 校验同源构建、合并原生模块并生成校验和
+        env:
+          SNAPKIT_NATIVE_DIR: target/staging/native
+        run: |
+          version=$(node -p 'require("./packages/snapkit/package.json").version')
+          stage=$(node packages/snapkit/check-build.cjs --stage)
+          out="$PWD/target/release-files"
+          mkdir -p "$out"
+          (cd "$stage" && npm pack --ignore-scripts --pack-destination="$out")
+          cp "target/staging/snapkit-$version.crate" "target/staging/SnapKit-$version-Windows-x64-Test.exe" "$out/"
+          cd "$out"
+          test -s "chaitin-snapkit-$version.tgz"
+          sha256sum ./*.tgz ./*.crate ./*.exe > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snapkit-release
+          path: target/release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: assemble
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: snapkit-release
+          path: release
+      - name: 只为已验证的版本标签创建 GitHub Release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "SnapKit $GITHUB_REF_NAME" \
+            --notes 'Electron / Node.js 请安装 .tgz（macOS 通用版、Windows x64、Linux glibc x64/arm64）。Rust 可直接使用此标签或下载 .crate。Windows EXE 为未正式签名的独立测试程序，不是 Node 绑定。' \
+            "chaitin-snapkit-$version.tgz" "snapkit-$version.crate" "SnapKit-$version-Windows-x64-Test.exe" SHA256SUMS
