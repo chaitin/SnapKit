@@ -1,6 +1,6 @@
 {
   "name": "@chaitin/snapkit",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Electron 主进程和 Node.js 可直接引用的原生交互截图与标注库",
   "main": "./index.cjs",
   "types": "./index.d.ts",

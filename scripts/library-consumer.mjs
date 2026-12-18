@@ -6,7 +6,7 @@ import {resolve} from 'node:path'
 import {snapkit,createSnapKit,SnapKitError,version} from '@chaitin/snapkit'
 const require = createRequire(import.meta.url)
 assert.equal(require('@chaitin/snapkit').snapkit, snapkit)
-assert.equal(version,'0.3.2')
+assert.equal(version,'0.3.3')
 const error = code => e => e instanceof SnapKitError && e.code === code
 await assert.rejects(snapkit.capture({output:'file',path:'relative'}),error('INVALID_ARGUMENT'))
 await assert.rejects(snapkit.capture({output:'png',silent:true}),error('INVALID_ARGUMENT'))
