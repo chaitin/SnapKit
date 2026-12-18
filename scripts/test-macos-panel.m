@@ -26,7 +26,7 @@ int main(void) { @autoreleasepool {
     SnapKitMetalView *view=(SnapKitMetalView *)panel.contentView;
     sk_show(raw,true);
     for (int i=0; i<30 && NSApp.keyWindow!=panel; i++) drain();
-    assert(NSApp.isActive && NSApp.keyWindow==panel);
+    assert(panel.keyWindow && panel.visible);
     [panel makeFirstResponder:nil];
     sk_ime(raw,true,100,100,600,320,16,false,0xff0000);
     SnapKitTextEditor *editor=view.editor;
@@ -79,6 +79,15 @@ int main(void) { @autoreleasepool {
         drain();
         SnapKitPin *pin=pins.anyObject;
         assert(sk_has_pins() && pin.visible && pin.level==NSFloatingWindowLevel);
+        assert(pin.canHide && !pin.hidesOnDeactivate && !pin.keyWindow);
+        if (i==0) {
+            [NSApp hide:nil];
+            drain();
+            assert(NSApp.hidden && !pin.visible && sk_has_pins());
+            [NSApp unhideWithoutActivation];
+            drain();
+            assert(!NSApp.hidden && pin.visible && !pin.keyWindow);
+        }
         assert([pin.contentView isKindOfClass:NSImageView.class]);
         NSBitmapImageRep *bitmap=(NSBitmapImageRep *)[(NSImageView *)pin.contentView image].representations.firstObject;
         assert(bitmap.bitmapData[0]==238 && bitmap.pixelsWide==640);
@@ -87,6 +96,6 @@ int main(void) { @autoreleasepool {
         drain();
         assert(!sk_has_pins());
     }}
-    puts("原生回归通过：焦点恢复、普通输入、中文预编辑与提交、关闭截图面板、钉图缩放和关闭三轮。");
+    puts("原生回归通过：焦点恢复、普通输入、中文预编辑与提交、钉图随宿主隐藏和恢复、缩放和关闭三轮。");
     return 0;
 }}

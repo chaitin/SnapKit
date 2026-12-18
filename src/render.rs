@@ -213,6 +213,8 @@ fn synthetic_upload() {
 
 pub struct Overlay<'a> {
     pub(crate) inactive: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) defer_hint: bool,
     bounds: Rect,
     view: View,
     selection: &'a Selection,
@@ -251,6 +253,8 @@ impl<'a> Overlay<'a> {
             .min(bounds.height() / 120.);
         Self {
             inactive: false,
+            #[cfg(target_os = "macos")]
+            defer_hint: false,
             bounds,
             view,
             selection,
@@ -352,6 +356,10 @@ impl<'a> Overlay<'a> {
             }
         } else {
             p.rect_filled(rect, 0., dim);
+        }
+        #[cfg(target_os = "macos")]
+        if self.defer_hint {
+            return;
         }
         if self.selection.ui.tooltips {
             let hint = if chinese {

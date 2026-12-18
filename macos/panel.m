@@ -12,6 +12,50 @@ enum { Move, Down, Up, Confirm, Escape, Cancel, Shortcut, Text, Preedit, Delete,
 - (BOOL)canBecomeMainWindow {return NO;}
 @end
 
+// 让 AppKit 暂借键盘焦点，不激活宿主，也不在结束时强制激活某个旧应用。
+static void configureCapturePanel(NSPanel *panel) {
+    panel.hidesOnDeactivate=NO;
+    panel.canHide=NO;
+    panel.becomesKeyOnlyIfNeeded=NO;
+    panel.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace |
+        NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+}
+
+// 后台面板借用键盘时，宿主未必有一次真正的 resignActive。监听工作区而非
+// 记录/重新激活旧应用，用户主动切换应用或 Space 时只取消本次请求。
+@interface SnapKitFocusWatch : NSObject
+@property uint64_t serial;
+@property pid_t original;
+@property (atomic) BOOL invalidated;
+@end
+@implementation SnapKitFocusWatch
+- (void)changed:(NSNotification *)note {
+    if ([note.name isEqual:NSWorkspaceDidActivateApplicationNotification]) {
+        NSRunningApplication *app=note.userInfo[NSWorkspaceApplicationKey];
+        if (app && app.processIdentifier==self.original) return;
+    }
+    if (self.invalidated) return;
+    self.invalidated=YES;
+    uint64_t serial=self.serial;
+    dispatch_async(dispatch_get_main_queue(), ^{sk_input(serial,0,Cancel,0,0,NULL);});
+}
+- (void)dealloc {
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+}
+@end
+void *sk_watch_focus(uint64_t serial) {
+    SnapKitFocusWatch *watch=[SnapKitFocusWatch new];
+    watch.serial=serial;
+    NSWorkspace *ws=NSWorkspace.sharedWorkspace;
+    watch.original=ws.frontmostApplication.processIdentifier;
+    [ws.notificationCenter addObserver:watch selector:@selector(changed:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+    [ws.notificationCenter addObserver:watch selector:@selector(changed:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
+    return (__bridge_retained void *)watch;
+}
+bool sk_focus_changed(void *ptr) {
+    return [(__bridge SnapKitFocusWatch *)ptr invalidated];
+}
+
 @class SnapKitTextEditor;
 @interface SnapKitMetalView : NSView
 @property uint64_t serial;
@@ -188,13 +232,12 @@ uint32_t sk_window_number(void *ptr){
 void *sk_create(uint64_t serial,size_t slot,uint32_t display,void **outLayer){
     NSScreen *screen=screenFor(display);
     if (!screen) return NULL;
-    SnapKitOverlayPanel *panel=[[SnapKitOverlayPanel alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    SnapKitOverlayPanel *panel=[[SnapKitOverlayPanel alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
     panel.releasedWhenClosed=NO;
     panel.hasShadow=NO;
     panel.level=NSPopUpMenuWindowLevel;
-    panel.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace|NSWindowCollectionBehaviorFullScreenAuxiliary;
+    configureCapturePanel(panel);
     panel.acceptsMouseMovedEvents=YES;
-    panel.hidesOnDeactivate=YES;
     SnapKitMetalView *view=[[SnapKitMetalView alloc] initWithFrame:NSMakeRect(0,0,screen.frame.size.width,screen.frame.size.height)];
     view.serial=serial;view.slot=slot;view.wantsLayer=YES;
     view.layer.contentsScale=screen.backingScaleFactor;
@@ -209,8 +252,33 @@ void *sk_create(uint64_t serial,size_t slot,uint32_t display,void **outLayer){
 }
 void sk_show(void *ptr,bool front){
     NSPanel *panel=(__bridge NSPanel *)ptr;
-    if(front){[NSApp activateIgnoringOtherApps:YES];[panel makeKeyAndOrderFront:nil];}
-    else [panel orderFront:nil];
+    [panel orderFrontRegardless];
+    if(front) [panel makeKeyWindow];
+}
+// 仅在显式启用性能诊断时观察首帧，不截获任何键鼠事件，也不持有关闭的窗口。
+typedef void (*SnapKitTraceCallback)(uint64_t, size_t, int);
+static void traceReady(SnapKitOverlayPanel *panel,BOOL front,BOOL reported,CFTimeInterval deadline,SnapKitTraceCallback notify) {
+    if (!panel || !panel.contentView) return;
+    SnapKitMetalView *view=(SnapKitMetalView *)panel.contentView;
+    BOOL visible=panel.visible && (panel.occlusionState & NSWindowOcclusionStateVisible);
+    if (visible && !reported) {
+        notify(view.serial,view.slot,0);
+        reported=YES;
+    }
+    if (visible && (!front || panel.keyWindow)) {
+        notify(view.serial,view.slot,1);
+        return;
+    }
+    if (CACurrentMediaTime()>=deadline) { notify(view.serial,view.slot,2); return; }
+    __weak SnapKitOverlayPanel *weak=panel;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        traceReady(weak,front,reported,deadline,notify);
+    });
+}
+void sk_trace_ready(void *ptr,bool front,SnapKitTraceCallback notify) {
+    __weak SnapKitOverlayPanel *weak=(__bridge SnapKitOverlayPanel *)ptr;
+    CFTimeInterval deadline=CACurrentMediaTime()+3;
+    dispatch_async(dispatch_get_main_queue(), ^{traceReady(weak,front,NO,deadline,notify);});
 }
 // macOS 15 之前无公开的对角缩放光标，绘制带白描边的双向箭头。
 static NSCursor *diagonalCursor(BOOL descending) {
@@ -358,7 +426,8 @@ void sk_save_as(void *ptr) {
     save.nameFieldStringValue=@"截图.png";
     save.message=@"将选区另存为 PNG，请使用未占用的文件名";
     save.level=NSPopUpMenuWindowLevel+1;
-    [save beginWithCompletionHandler:^(NSModalResponse result){
+    // 使用仍持有键盘的截图面板作为父窗口。独立的保存框在后台可能可见但无法输入。
+    [save beginSheetModalForWindow:panel completionHandler:^(NSModalResponse result){
         view.accessory=nil;
         NSString *path=result==NSModalResponseOK?save.URL.path:nil;
         if(path && ![path.pathExtension.lowercaseString isEqualToString:@"png"]) path=[path stringByAppendingPathExtension:@"png"];
@@ -396,11 +465,14 @@ static bool showPin(uint32_t display, double x, double y, uint32_t w, uint32_t h
     NSImage *image=[[NSImage alloc] initWithSize:size];
     [image addRepresentation:bitmap];
     NSRect rect=NSMakeRect(NSMinX(screen.frame)+x/scale,NSMaxY(screen.frame)-y/scale-size.height,size.width,size.height);
-    SnapKitPin *pin=[[SnapKitPin alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable|NSWindowStyleMaskUtilityWindow backing:NSBackingStoreBuffered defer:NO];
+    SnapKitPin *pin=[[SnapKitPin alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable|NSWindowStyleMaskUtilityWindow|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
     pin.title=@"截图 · 置顶";
     pin.releasedWhenClosed=NO;
     pin.level=NSFloatingWindowLevel;
-    pin.movableByWindowBackground=YES; pin.hidesOnDeactivate=NO;
+    // 钉图不是临时截图面板：切换应用仍置顶，但用户隐藏宿主时必须一起隐藏。
+    pin.hidesOnDeactivate=NO;
+    pin.canHide=YES;
+    pin.movableByWindowBackground=YES;
     NSImageView *content=[[NSImageView alloc] initWithFrame:NSMakeRect(0,0,size.width,size.height)];
     content.image=image;
     content.imageScaling=NSImageScaleProportionallyUpOrDown;
@@ -408,7 +480,7 @@ static bool showPin(uint32_t display, double x, double y, uint32_t w, uint32_t h
     pin.contentAspectRatio=size;
     [pin setFrame:[pin constrainFrameRect:pin.frame toScreen:screen] display:NO];
     if (!pins) pins=[NSMutableSet set];
-    [pin orderFront:nil];
+    [pin orderFrontRegardless];
     [pins addObject:pin];
     return true;
 }

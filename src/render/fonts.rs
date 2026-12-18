@@ -140,6 +140,31 @@ pub(super) fn chinese(ctx: &Context, ui: crate::UiOptions) -> bool {
         && ctx.fonts_mut(|f| f.has_glyphs(&FontId::proportional(13.), "拖动框选单击吸附窗口取消"))
 }
 
+fn font_key() -> egui::Id {
+    egui::Id::new("snapkit-system-fonts")
+}
+
+fn load_system() -> FontDefinitions {
+    let mut db = Database::new();
+    db.load_system_fonts();
+    definitions(&db)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn hint_fonts() -> FontDefinitions {
+    // 保留所有自定义字体族，即使系统字体枚举失败也可使用常规字形。
+    std::panic::catch_unwind(load_system).unwrap_or_else(|_| definitions(&Database::new()))
+}
+
+pub(crate) fn install(ctx: &Context, fonts: FontDefinitions) {
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|d| d.insert_temp(font_key(), true));
+}
+
+pub(crate) fn loaded(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(font_key()).is_some())
+}
+
 // 中文提示在第一帧就需要字体；关闭提示或使用英文时仍延迟到文字标注。
 pub(crate) fn prepare(ctx: &Context, selection: &Selection) {
     let needs_hints = selection.ui.tooltips && selection.ui.locale == crate::Locale::ZhCn;
@@ -149,14 +174,10 @@ pub(crate) fn prepare(ctx: &Context, selection: &Selection) {
     {
         return;
     }
-    let key = egui::Id::new("snapkit-system-fonts");
-    if ctx.data(|d| d.get_temp::<bool>(key).is_some()) {
+    if loaded(ctx) {
         return;
     }
-    let mut db = Database::new();
-    db.load_system_fonts();
-    ctx.set_fonts(definitions(&db));
-    ctx.data_mut(|d| d.insert_temp(key, true));
+    install(ctx, load_system());
 }
 
 #[cfg(test)]

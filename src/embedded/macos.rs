@@ -62,9 +62,12 @@ unsafe extern "C" {
     fn sk_tick(serial: u64);
     fn sk_layer() -> Ptr;
     fn sk_release(ptr: Ptr);
+    fn sk_watch_focus(serial: u64) -> Ptr;
+    fn sk_focus_changed(watch: Ptr) -> bool;
     fn sk_scale(key: u32) -> f64;
     fn sk_create(serial: u64, slot: usize, display: u32, layer: *mut Ptr) -> Ptr;
     fn sk_show(panel: Ptr, front: bool);
+    fn sk_trace_ready(panel: Ptr, front: bool, notify: extern "C" fn(u64, usize, i32));
     fn sk_hide(panel: Ptr);
     fn sk_pin(display: u32, x: f64, y: f64, w: u32, h: u32, rgba: *const u8) -> bool;
     fn sk_has_pins() -> bool;
@@ -97,6 +100,29 @@ pub(crate) fn main_thread() -> bool {
     unsafe { sk_main() }
 }
 
+// 诊断回调不经过输入事件派发，不能续期、撤销或改变会话。
+extern "C" fn trace_ready(serial: u64, screen: usize, event: i32) {
+    let _ = std::panic::catch_unwind(|| {
+        UI.with(|slot| {
+            let Ok(slot) = slot.try_borrow() else {
+                return;
+            };
+            let Some(job) = slot.as_ref().and_then(|ui| ui.job.as_ref()) else {
+                return;
+            };
+            if job.serial != serial {
+                return;
+            }
+            let stage = match event {
+                0 => "panel_visible",
+                1 => "input_ready",
+                _ => "ready_timeout",
+            };
+            job.trace.screen(stage, screen);
+        });
+    });
+}
+
 pub(super) fn has_pins() -> bool {
     // AppKit 桥接层仅在主线程访问存活的窗口集合。
     unsafe { sk_has_pins() }
@@ -122,7 +148,19 @@ pub(crate) fn wait_main(rx: &mpsc::Receiver<Result<Capture>>) -> Result<Capture>
     }
 }
 
-fn post<F: FnOnce() + Send + 'static>(f: F) {
+fn post(f: impl FnOnce() + Send + 'static) {
+    // SAFETY: 工作线程投递的闭包可跨线程移动。
+    unsafe { enqueue_main(f) };
+}
+
+fn defer_on_main(f: impl FnOnce() + 'static) {
+    // SAFETY: 闭包的创建、调用和析构都在 AppKit 主线程，允许持有非 Send 的观察者。
+    assert!(main_thread());
+    unsafe { enqueue_main(f) };
+}
+
+// SAFETY: 仅允许在主线程提交非 Send 闭包。
+unsafe fn enqueue_main<F: FnOnce() + 'static>(f: F) {
     extern "C" fn run<F: FnOnce()>(ptr: Ptr) {
         // SAFETY: sk_post 在主队列恰好执行一次，回收与传入相同的 Box<F>。
         let f = unsafe { Box::from_raw(ptr.cast::<F>()) };
@@ -233,19 +271,30 @@ fn notify_ready(result: Result<()>) {
 }
 
 pub(crate) fn submit(job: Job) -> Result<()> {
+    // 预热可以与其他调用共享，但焦点基线必须属于本次截图，不能等 GPU 就绪才记录。
+    let focus = FocusWatch::new(job.serial)?;
+    job.trace.mark("init_begin");
     initialize(move |result| {
+        job.trace.mark("init_end");
+        if focus.changed() || !job.active() {
+            job.complete(Err(Error::Cancelled), &mut None);
+            return;
+        }
         if let Err(e) = result {
             job.complete(Err(e), &mut None);
             return;
         }
         let serial = job.serial;
-        post(move || {
+        job.trace.mark("main_queued");
+        defer_on_main(move || {
+            job.trace.mark("main_begin");
             UI.with_borrow_mut(|slot| {
                 let Some(ui) = slot.as_mut() else {
                     return;
                 };
                 // 安装 job 后、定时器启动前发生异常也要释放互斥票据并唤醒等待方。
                 ui.job = Some(job);
+                ui.focus = Some(focus);
                 let started =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui.start(serial)))
                         .unwrap_or(Err(Error::Capture));
@@ -374,7 +423,9 @@ struct Ui {
     instance: wgpu::Instance,
     gpu: RenderState,
     context: egui::Context,
+    loading_hints: bool,
     job: Option<Job>,
+    focus: Option<FocusWatch>,
     mode: Option<Mode>,
     displays: Vec<Display>,
     screens: Vec<Screen>,
@@ -392,6 +443,30 @@ fn surface(instance: &wgpu::Instance, layer: Ptr) -> Result<wgpu::Surface<'stati
 }
 
 struct Layer(Ptr);
+struct FocusWatch(Ptr);
+impl FocusWatch {
+    fn new(serial: u64) -> Result<Self> {
+        if !main_thread() {
+            return Err(Error::Unavailable);
+        }
+        // SAFETY: AppKit 主线程注册，返回的所有权由 Drop 释放。
+        let ptr = unsafe { sk_watch_focus(serial) };
+        if ptr.is_null() {
+            return Err(Error::Unavailable);
+        }
+        Ok(Self(ptr))
+    }
+
+    fn changed(&self) -> bool {
+        // SAFETY: 与 Ui 同在 AppKit 主线程，观察对象在 Drop 前有效。
+        unsafe { sk_focus_changed(self.0) }
+    }
+}
+impl Drop for FocusWatch {
+    fn drop(&mut self) {
+        unsafe { sk_release(self.0) };
+    }
+}
 impl Drop for Layer {
     fn drop(&mut self) {
         unsafe { sk_release(self.0) }
@@ -430,7 +505,9 @@ impl Ui {
             instance,
             gpu,
             context,
+            loading_hints: false,
             job: None,
+            focus: None,
             mode: None,
             displays: vec![],
             screens: vec![],
@@ -439,23 +516,72 @@ impl Ui {
         }
     }
     fn start(&mut self, serial: u64) -> Result<()> {
-        if !self.job.as_ref().is_some_and(Job::active) {
+        // 初始化回调到主队列执行之间也可能切换应用；失效时不能弹权限框或抓屏。
+        if self.focus.as_ref().is_none_or(FocusWatch::changed)
+            || !self.job.as_ref().is_some_and(Job::active)
+        {
             return Err(Error::Cancelled);
         }
-        platform::authorize()?;
-        if !self.job.as_ref().is_some_and(Job::active) {
+        let job = self.job.as_ref().ok_or(Error::Cancelled)?;
+        let trace = job.trace.clone();
+        let hints = job.ui.tooltips && job.ui.locale == crate::Locale::ZhCn;
+        trace.mark("authorize_begin");
+        let permission = platform::authorize();
+        trace.mark("authorize_end");
+        permission?;
+        if self.focus.as_ref().is_some_and(FocusWatch::changed)
+            || !self.job.as_ref().is_some_and(Job::active)
+        {
             return Err(Error::Cancelled);
         }
         self.displays = layout()?;
+        trace.mark("displays_ready");
         platform::prioritize(&mut self.displays);
         self.deadline = Instant::now() + Duration::from_secs(5);
         let displays = self.displays.clone();
-        let trace = self.job.as_ref().unwrap().trace.clone();
+        trace.mark("worker_queued");
         thread::spawn(move || {
+            trace.mark("worker_begin");
             let frames = std::panic::catch_unwind(|| platform::capture(&displays, &trace))
                 .unwrap_or(Err(Error::Capture));
-            post(move || dispatch(serial, |ui| ui.show(frames?)));
+            trace.mark("frames_done");
+            trace.mark("present_queued");
+            post(move || {
+                trace.mark("present_begin");
+                dispatch(serial, |ui| ui.show(frames?));
+            });
         });
+        // 先发起取帧。首次中文提示的字体发现与抓屏并行，首帧无需等待字体就绪。
+        if hints && !self.loading_hints && !render::fonts::loaded(&self.context) {
+            self.loading_hints = thread::Builder::new()
+                .name("snapkit-fonts".into())
+                .spawn(move || {
+                    let fonts = render::fonts::hint_fonts();
+                    post(move || {
+                        let redraw = UI.with_borrow_mut(|slot| {
+                            let ui = slot.as_mut()?;
+                            ui.loading_hints = false;
+                            render::fonts::install(&ui.context, fonts);
+                            let job = ui.job.as_ref()?;
+                            if job.serial == serial {
+                                job.trace.mark("hint_fonts_installed");
+                            }
+                            (ui.mode.is_none() && !ui.screens.is_empty() && job.ui.tooltips)
+                                .then_some(job.serial)
+                        });
+                        // 字体缓存归同一 UI 上下文。只刷新当前会话，不保留任何请求、窗口或屏幕像素。
+                        if let Some(serial) = redraw {
+                            dispatch(serial, |ui| {
+                                for i in 0..ui.screens.len() {
+                                    ui.draw(i)?;
+                                }
+                                Ok(())
+                            });
+                        }
+                    });
+                })
+                .is_ok();
+        }
         Ok(())
     }
     fn validate(&self) -> Result<()> {
@@ -469,11 +595,15 @@ impl Ui {
     }
     fn show(&mut self, frames: Vec<RgbaImage>) -> Result<()> {
         self.validate()?;
-        let serial = self.job.as_ref().ok_or(Error::Cancelled)?.serial;
+        let job = self.job.as_ref().ok_or(Error::Cancelled)?;
+        let serial = job.serial;
+        let trace = &job.trace;
+        trace.mark("layout_verified");
         if frames.is_empty() || frames.len() != self.displays.len() {
             return Err(Error::Capture);
         }
         for (i, frame) in frames.into_iter().enumerate() {
+            trace.screen("panel_begin", i);
             let display = &self.displays[i];
             let mut layer = std::ptr::null_mut();
             let raw = unsafe { sk_create(serial, i, display.key, &mut layer) };
@@ -481,6 +611,7 @@ impl Ui {
                 return Err(Error::Capture);
             }
             let panel = Panel(raw);
+            trace.screen("panel_created", i);
             let surface = surface(&self.instance, layer)?;
             let (w, h) = display.size;
             if w.max(h) > self.gpu.device.limits().max_texture_dimension_2d {
@@ -492,7 +623,9 @@ impl Ui {
             config.format = self.gpu.target_format;
             config.desired_maximum_frame_latency = 1;
             surface.configure(&self.gpu.device, &config);
+            trace.screen("surface_ready", i);
             let texture = Renderer::upload_to(&self.gpu, &frame)?;
+            trace.screen("texture_queued", i);
             let mut selection = Selection::default();
             selection.native_text = true;
             let job = self.job.as_ref().ok_or(Error::Cancelled)?;
@@ -513,8 +646,12 @@ impl Ui {
                 button: None,
                 candidates: vec![],
             });
-            self.draw(i)?;
+            self.draw_frame(i, trace.enabled.then_some(trace))?;
             unsafe { sk_show(raw, i == 0) };
+            trace.screen("panel_ordered", i);
+            if trace.enabled {
+                unsafe { sk_trace_ready(raw, i == 0, trace_ready) };
+            }
         }
         self.deadline = Instant::now() + Duration::from_secs(300);
         let displays = self.displays.clone();
@@ -551,27 +688,46 @@ impl Ui {
         Ok(())
     }
     fn draw(&self, i: usize) -> Result<()> {
+        self.draw_frame(i, None)
+    }
+    fn draw_frame(&self, i: usize, first: Option<&crate::Trace>) -> Result<()> {
         let s = &self.screens[i];
         let d = &self.displays[i];
         let (w, h) = d.size;
         let v = s.view(d);
-        let overlay = Overlay::from_size(
+        let mut overlay = Overlay::from_size(
             d.size,
             d.scale,
             v,
             &s.selection,
             self.job.as_ref().ok_or(Error::Cancelled)?.target,
         );
+        overlay.defer_hint = self.loading_hints && s.selection.ui.locale == crate::Locale::ZhCn;
         let frame = s
             .surface
             .get_current_texture()
             .map_err(|_| Error::Capture)?;
+        if let Some(trace) = first {
+            trace.screen("drawable_ready", i);
+        }
         let input = egui::RawInput {
             max_texture_side: Some(self.gpu.device.limits().max_texture_dimension_2d as usize),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32))),
             ..Default::default()
         };
-        render::fonts::prepare(&self.context, &s.selection);
+        if !self.loading_hints {
+            render::fonts::prepare(&self.context, &s.selection);
+        }
+        if let Some(trace) = first {
+            trace.screen(
+                if self.loading_hints {
+                    "hint_fonts_pending"
+                } else {
+                    "fonts_ready"
+                },
+                i,
+            );
+        }
         let out = self.context.run(input, |ctx| {
             overlay.paint(&ctx.layer_painter(egui::LayerId::background()), s.texture)
         });
@@ -608,17 +764,47 @@ impl Ui {
             });
             renderer.render(&mut pass.forget_lifetime(), &shapes, &desc);
         }
-        self.gpu
+        if let Some(trace) = first {
+            trace.screen("first_frame_encoded", i);
+        }
+        let submission = self
+            .gpu
             .queue
             .submit(commands.into_iter().chain([encoder.finish()]));
         for id in &out.textures_delta.free {
             renderer.free_texture(id);
         }
         frame.present();
+        if let Some(trace) = first {
+            trace.screen("first_frame_submitted", i);
+            // write_texture 和首帧同批提交。仅诊断时在工作线程等这一次 GPU 栅栏。
+            let device = self.gpu.device.clone();
+            let trace = trace.clone();
+            let _ = thread::Builder::new()
+                .name("snapkit-trace".into())
+                .spawn(move || {
+                    let result = device.poll(wgpu::PollType::Wait {
+                        submission_index: Some(submission),
+                        timeout: Some(Duration::from_secs(3)),
+                    });
+                    trace.screen(
+                        if result.is_ok() {
+                            "gpu_upload_and_draw_done"
+                        } else {
+                            "gpu_wait_failed"
+                        },
+                        i,
+                    );
+                });
+        }
         Ok(())
     }
     fn finish(&mut self, result: Result<Confirmed>) {
         let job = self.job.take();
+        self.focus = None;
+        if let Some(j) = &job {
+            j.trace.mark("finish");
+        }
         self.mode = None;
         for s in self.screens.drain(..) {
             self.gpu.renderer.write().free_texture(&s.texture);
@@ -786,8 +972,10 @@ impl Ui {
                                 let panel = s.panel.0;
                                 sel.toolbar_hover = None;
                                 self.mode = Some(Mode::Saving(i));
-                                for screen in &self.screens {
-                                    unsafe { sk_hide(screen.panel.0) };
+                                for (index, screen) in self.screens.iter().enumerate() {
+                                    if index != i {
+                                        unsafe { sk_hide(screen.panel.0) };
+                                    }
                                 }
                                 unsafe { sk_save_as(panel) };
                                 return Ok(());
@@ -855,7 +1043,7 @@ fn dispatch(serial: u64, action: impl FnOnce(&mut Ui) -> Result<()>) {
         let Some(job) = ui.job.as_ref().filter(|j| j.serial == serial) else {
             return;
         };
-        let result = if !job.active() {
+        let result = if !job.active() || ui.focus.as_ref().is_some_and(FocusWatch::changed) {
             Err(Error::Cancelled)
         } else if Instant::now() >= ui.deadline {
             Err(if ui.screens.is_empty() {
