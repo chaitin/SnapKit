@@ -1,12 +1,12 @@
-# SnapKit 0.3.3 · SDK 接入
+# SnapKit 0.4.0 · SDK 接入
 
 新应用使用进程内库，不安装 CLI、Agent 或独立应用。下面的安装命令在**消费项目**执行。可从 GitHub Releases 下载版本包，或按[构建指南](build.md)生成匹配平台的包。详见[架构和错误语义](architecture.md)。
 
 ## Electron / Node.js
 
 ~~~sh
-gh release download v0.3.3 -R chaitin/SnapKit -p 'chaitin-snapkit-0.3.3.tgz'
-npm install ./chaitin-snapkit-0.3.3.tgz
+gh release download v0.4.0 -R chaitin/SnapKit -p 'chaitin-snapkit-0.4.0.tgz'
+npm install ./chaitin-snapkit-0.4.0.tgz
 ~~~
 
 从 Electron 主进程引用，等 app.whenReady() 后再初始化。默认返回选区 PNG Buffer；clipboard 和 file 模式正常交付返回 true；文件模式要求绝对路径且不覆盖。null 表示取消、另存、钉图或已由宿主动作处理，不能据此自动重试。取消当前句柄用 snapkit.cancel() 或 AbortSignal。不要从渲染进程直接暴露原生模块、任意路径或命令。
@@ -31,21 +31,21 @@ const png = await snapkit.capture({ output: 'png' })
 
 ~~~toml
 [dependencies]
-snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.3.3" }
+snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.4.0" }
 ~~~
 
 或下载本地源码包：
 
 ~~~sh
-gh release download v0.3.3 -R chaitin/SnapKit -p 'snapkit-0.3.3.crate'
-tar -xzf snapkit-0.3.3.crate
+gh release download v0.4.0 -R chaitin/SnapKit -p 'snapkit-0.4.0.crate'
+tar -xzf snapkit-0.4.0.crate
 ~~~
 
 把解压目录放在消费项目旁边并添加下面的依赖，或直接指向 SnapKit 仓库根目录。[library.rs](../examples/library.rs) 适合没有现成 GUI 循环的程序。macOS 从主线程提交请求，已有 Cocoa 循环时使用 kit.start() 后交给工作线程调用 wait()，不要在 UI 主线程阻塞。Windows 和 Linux 使用进程内专用窗口线程；已使用同一份 winit 事件循环的宿主可能无法创建第二个循环，不应直接假定可以共存。
 
 ~~~toml
 [dependencies]
-snapkit = { path = "../snapkit-0.3.3" }
+snapkit = { path = "../snapkit-0.4.0" }
 ~~~
 
 ## 验证边界（历史记录，不是当前包的验收结果）

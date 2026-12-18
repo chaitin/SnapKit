@@ -6,11 +6,11 @@
 
 [发布工作流](../.github/workflows/release.yml) 在 main 推送或拉取请求时执行基础检查。手动运行可构建全部平台并生成名为 `snapkit-release` 的工作流产物，不创建公开版本。只有推送与 Cargo 和 npm 包版本一致的 `v主版本.次版本.修订号` 标签才会发布。
 
-发布前先确认当前修订通过检查。以 0.3.3 为例，维护者可在对应提交上运行 `git tag v0.3.3`，再单独执行 `git push origin refs/tags/v0.3.3`。不要移动已发布的标签。
+发布前先确认当前修订通过检查。以 0.4.0 为例，维护者可在对应提交上运行 `git tag v0.4.0`，再单独执行 `git push origin refs/tags/v0.4.0`。不要移动已发布的标签。
 
 macOS 通用模块、Windows x64 模块、Debian 12 x64 和 arm64 模块分别在对应环境构建。聚合任务核对每个模块的版本、接口、源码指纹和文件摘要，打包成一个 npm 压缩包。全部成功后，独立的发布任务才会写入 GitHub Releases。它不会向 npm 或 crates.io 发布，也不会为 Windows 测试程序签名。
 
-在空目录运行 `gh release download v0.3.3 -R chaitin/SnapKit` 后，使用 `sha256sum --check SHA256SUMS`（macOS：`shasum -a 256 -c SHA256SUMS`）核对文件。校验和不能代替平台签名和真机验收。
+在空目录运行 `gh release download v0.4.0 -R chaitin/SnapKit` 后，使用 `sha256sum --check SHA256SUMS`（macOS：`shasum -a 256 -c SHA256SUMS`）核对文件。校验和不能代替平台签名和真机验收。
 
 ## Rust SDK
 

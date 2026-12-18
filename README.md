@@ -18,11 +18,11 @@ SnapKit 让桌面应用在自己的进程内完成截图、选区、标注和导
 从 GitHub Releases 下载对应版本的 npm 包（未发布到 npm 公共仓库）。确认该版本已发布后，在消费项目目录运行：
 
 ~~~sh
-gh release download v0.3.3 -R chaitin/SnapKit -p 'chaitin-snapkit-0.3.3.tgz'
-npm install ./chaitin-snapkit-0.3.3.tgz
+gh release download v0.4.0 -R chaitin/SnapKit -p 'chaitin-snapkit-0.4.0.tgz'
+npm install ./chaitin-snapkit-0.4.0.tgz
 ~~~
 
-使用 pnpm 时把第二条换成 `pnpm add ./chaitin-snapkit-0.3.3.tgz`。不要直接安装 Git 仓库根目录：原生模块由发布流程编译，源码中不包含 `.node` 文件。也可从仓库的 Releases 页面手动下载。
+使用 pnpm 时把第二条换成 `pnpm add ./chaitin-snapkit-0.4.0.tgz`。不要直接安装 Git 仓库根目录：原生模块由发布流程编译，源码中不包含 `.node` 文件。也可从仓库的 Releases 页面手动下载。
 
 ~~~ts
 import { app } from 'electron'
@@ -43,12 +43,12 @@ export async function takeScreenshot() {
 
 ~~~toml
 [dependencies]
-snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.3.3" }
+snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.4.0" }
 ~~~
 
 本地开发也可使用 `snapkit = { path = "../snapkit" }` 引用源码。
 
-若使用交付的 .crate，请先按 gzip tar 解压，path 指向解压后的 snapkit-0.3.3 目录。未发布到 crates.io。下面是没有现成 GUI 事件循环的阻塞示例。
+若使用交付的 .crate，请先按 gzip tar 解压，path 指向解压后的 snapkit-0.4.0 目录。未发布到 crates.io。下面是没有现成 GUI 事件循环的阻塞示例。
 
 ~~~rust
 use snapkit::{SnapKit, Output, Capture, Error};
@@ -88,7 +88,7 @@ fn main() -> snapkit::Result<()> {
 
 文字工具用滑杆调节字号（12、16、24、32、48，默认 16），点 B 切换加粗。调整只作用于当前草稿或选中的文字，不会批量修改其他文字。W 在文字工具中切换常用字号，其他绘图工具仍切换线宽。
 
-**标注二次编辑（开发版，v0.3.3 未包含）：** 使用箭头、矩形、椭圆或文字工具时，直接拖动已有标注就能移动，单击改样式，双击文字改内容，无需切换到选区工具。空白处继续绘制，按住 Option / Alt 可在旧标注上叠画。详见[操作说明](packages/snapkit/README.md#标注二次编辑)。
+**标注二次编辑（v0.4.0 起）：** 使用箭头、矩形、椭圆或文字工具时，直接拖动已有标注就能移动，单击改样式，双击文字改内容，无需切换到选区工具。空白处继续绘制，按住 Option / Alt 可在旧标注上叠画。详见[操作说明](packages/snapkit/README.md#标注二次编辑)。
 
 ## 工具栏扩展
 

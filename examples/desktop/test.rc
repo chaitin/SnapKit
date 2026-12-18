@@ -2,8 +2,8 @@
 1 24 "app.manifest"
 1 ICON "snapkit.ico"
 1 VERSIONINFO
-FILEVERSION 0,3,3,0
-PRODUCTVERSION 0,3,3,0
+FILEVERSION 0,4,0,0
+PRODUCTVERSION 0,4,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x2L
 FILEOS 0x40004L
@@ -14,10 +14,10 @@ BEGIN
     BLOCK "080404B0"
     BEGIN
       VALUE "FileDescription", "SnapKit 截图测试版"
-      VALUE "FileVersion", "0.3.3.0"
+      VALUE "FileVersion", "0.4.0.0"
       VALUE "ProductName", "SnapKit"
-      VALUE "ProductVersion", "0.3.3"
-      VALUE "OriginalFilename", "SnapKit-0.3.3-Windows-x64-Test.exe"
+      VALUE "ProductVersion", "0.4.0"
+      VALUE "OriginalFilename", "SnapKit-0.4.0-Windows-x64-Test.exe"
     END
   END
   BLOCK "VarFileInfo"
