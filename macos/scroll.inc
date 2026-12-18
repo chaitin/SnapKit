@@ -189,10 +189,49 @@ static NSColor *scrollColor(int r,int g,int b) {
     return [NSColor colorWithSRGBRed:r/255.0 green:g/255.0 blue:b/255.0 alpha:1];
 }
 
+// 使用实时桌面作为底图，不能重新显示普通截图时冻结的编辑窗口。
+@interface SnapKitScrollMaskView : NSView
+@property NSRect selection;
+@end
+@implementation SnapKitScrollMaskView
+- (void)drawRect:(NSRect)dirty {
+    CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
+    CGContextClearRect(ctx,dirty);
+    CGContextAddRect(ctx,self.bounds);
+    if (!NSIsEmptyRect(_selection)) CGContextAddRect(ctx,_selection);
+    // 与 src/render.rs 的普通框选遮罩保持相同的黑色透明度。
+    CGContextSetRGBFillColor(ctx,0,0,0,116.0/255.0);
+    CGContextEOFillPath(ctx);
+    if (NSIsEmptyRect(_selection)) return;
+
+    // 描边放在选区外，贴屏幕边缘时才向内收，避免整屏框选时看不到边界。
+    NSRect outer=NSIntersectionRect(self.bounds,NSInsetRect(_selection,-2,-2));
+    [scrollColor(0,190,124) setStroke];
+    CGContextStrokeRectWithWidth(ctx,NSInsetRect(outer,1,1),2);
+}
+@end
+
+static NSPanel *scrollMask(NSRect frame,NSRect region) {
+    NSPanel *mask=[[NSPanel alloc] initWithContentRect:frame
+        styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    mask.releasedWhenClosed=NO;
+    mask.opaque=NO;mask.backgroundColor=NSColor.clearColor;mask.hasShadow=NO;
+    mask.ignoresMouseEvents=YES;
+    configureCapturePanel(mask);
+    mask.level=NSPopUpMenuWindowLevel-1;
+    mask.animationBehavior=NSWindowAnimationBehaviorNone;
+    SnapKitScrollMaskView *view=[[SnapKitScrollMaskView alloc] initWithFrame:NSMakeRect(0,0,NSWidth(frame),NSHeight(frame))];
+    // region 已经是 AppKit 全局点坐标。保留 Retina 的半点边界，只平移原点。
+    if (!NSIsEmptyRect(region)) view.selection=NSOffsetRect(region,-NSMinX(frame),-NSMinY(frame));
+    mask.contentView=view;
+    return mask;
+}
+
 @interface SnapKitScrollPanel : NSPanel
 @property uint64_t serial;
 @property size_t slot;
-@property (strong) NSPanel *border;
+@property (copy) NSArray<NSPanel *> *masks;
 @property BOOL english;
 @property BOOL tooltips;
 @property BOOL canUndo;
@@ -265,7 +304,8 @@ static NSColor *scrollColor(int r,int g,int b) {
     self.localWheel=nil; self.globalWheel=nil;
     if(@available(macOS 12.3,*)) [(SnapKitRegionStream *)self.source stop];
     self.source=nil;
-    [self.border close]; self.border=nil;
+    for (NSPanel *mask in self.masks) [mask close];
+    self.masks=nil;
     [super close];
 }
 - (void)trackScroll:(NSRect)rect {
@@ -365,8 +405,9 @@ static SnapKitScrollPanel *makeScrollPanel(SnapKitMetalView *view,NSScreen *scre
     if(x+w>NSMaxX(bounds)-8) x=NSMinX(region)-w-14;
     if(x<NSMinX(bounds)+8) x=NSMaxX(bounds)-w-12;
     CGFloat y=MAX(NSMinY(bounds)+8,MIN(NSMaxY(region),NSMaxY(bounds)-8)-h);
-    SnapKitScrollPanel *panel=[[SnapKitScrollPanel alloc] initWithContentRect:NSMakeRect(x,y,w,h) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    SnapKitScrollPanel *panel=[[SnapKitScrollPanel alloc] initWithContentRect:NSMakeRect(x,y,w,h) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
     panel.level=NSPopUpMenuWindowLevel;
+    configureCapturePanel(panel);
     panel.releasedWhenClosed=NO;
     panel.opaque=NO; panel.backgroundColor=NSColor.clearColor; panel.hasShadow=YES;
     panel.movableByWindowBackground=YES;
@@ -409,13 +450,15 @@ static SnapKitScrollPanel *makeScrollPanel(SnapKitMetalView *view,NSScreen *scre
     panel.resumeButton=scrollButton(panel,ScrollResume,NSMakeRect(84,0,24,24),@"继续",@"Resume");
     panel.resumeButton.hidden=YES;
     [panel fitPreview:region.size];
-    NSPanel *border=[[NSPanel alloc] initWithContentRect:NSInsetRect(region,-2,-2) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-    border.releasedWhenClosed=NO; border.opaque=NO; border.backgroundColor=NSColor.clearColor;
-    border.level=NSFloatingWindowLevel; border.hasShadow=NO; border.ignoresMouseEvents=YES;
-    border.contentView.wantsLayer=YES; border.contentView.layer.borderWidth=2;
-    border.contentView.layer.borderColor=[NSColor colorWithSRGBRed:0 green:0.745 blue:0.486 alpha:1].CGColor;
-    panel.border=border; view.accessory=panel;
-    [border orderFront:nil];[panel makeKeyAndOrderFront:nil];
+    // 第一扇窗口只负责选区所在屏幕。其他屏幕全暗，镜像显示器不重复覆盖。
+    NSMutableArray<NSPanel *> *masks=[NSMutableArray arrayWithObject:scrollMask(screen.frame,region)];
+    for (NSScreen *other in NSScreen.screens) {
+        if (!NSIntersectsRect(other.frame,screen.frame)) [masks addObject:scrollMask(other.frame,NSZeroRect)];
+    }
+    panel.masks=masks; view.accessory=panel;
+    for (NSPanel *mask in masks) [mask orderFrontRegardless];
+    [panel orderFrontRegardless];
+    [panel makeKeyWindow];
     return panel;
 }
 bool sk_scroll_available(void) {
@@ -429,7 +472,8 @@ void sk_scroll_retry(void *ptr) {
         [(SnapKitRegionStream *)panel.source stop];
         panel.wheelEvents=0;
         SnapKitRegionStream *source=[SnapKitRegionStream new];panel.source=source;
-        NSSet *ids=[NSSet setWithObjects:@(panel.windowNumber),@(panel.border.windowNumber),nil];
+        // 只采集目标显示器，遮罩和绿色边框共用一个被排除的窗口。
+        NSSet *ids=[NSSet setWithObjects:@(panel.windowNumber),@(panel.masks.firstObject.windowNumber),nil];
         [source startOn:panel.displayID rect:panel.crop pixels:panel.pixels excluded:ids attempt:0];
     }
 }
