@@ -64,13 +64,25 @@ int main(void) { @autoreleasepool {
     drain();
     assert(events[Down] && events[Move] && events[Up] && events[Cancel]);
     assert(events[Escape] && events[Confirm] && events[Shortcut] && [lastText isEqualToString:@"z"]);
-    sk_ime(raw,true,20,20,600,240,16,false,0xff0000);
+    [panel sendEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(40,40)
+            modifierFlags:NSEventModifierFlagOption timestamp:NSProcessInfo.processInfo.systemUptime
+            windowNumber:panel.windowNumber context:nil eventNumber:2 clickCount:1 pressure:1]];
+    drain();
+    assert([lastText isEqualToString:@"draw"]);
+    [panel sendEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(60,60)
+            modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:panel.windowNumber
+            context:nil eventNumber:3 clickCount:1 pressure:1]];
+    [panel sendEvent:key(panel,51,@"\177",0)];
+    [panel sendEvent:key(panel,117,@"\uF728",0)];
+    drain();
+    assert(events[Delete]==2);
+    sk_ime(raw,true,20,20,600,240,16,false,0xff0000,NULL);
     assert(view.editor && panel.firstResponder == view.editor);
     [view.editor setMarkedText:@"zhong" selectedRange:NSMakeRange(5,0) replacementRange:NSMakeRange(NSNotFound,0)];
     [view.editor insertText:@"中" replacementRange:NSMakeRange(NSNotFound,0)];
     drain();
     assert(events[Preedit] && events[Text] && [lastText isEqualToString:@"中"]);
-    sk_ime(raw,false,0,0,0,0,0,false,0);
+    sk_ime(raw,false,0,0,0,0,0,false,0,NULL);
     assert(panel.firstResponder == view && workspace.frontmostApplication.processIdentifier == before);
     int cancels=events[Cancel];
     sk_hide(raw);

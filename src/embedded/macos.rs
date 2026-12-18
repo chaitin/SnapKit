@@ -36,7 +36,7 @@ pub(super) fn pin(display: u32, at: Region, confirmed: Confirmed) -> Result<Capt
 }
 use crate::{
     Error, Result,
-    editor::{Action, Point, Region, Selection, View},
+    editor::{Action, Mark, Point, Region, Selection, View},
     output::Confirmed,
     platform::{self, Display},
     render::{self, Overlay, Renderer},
@@ -83,6 +83,17 @@ unsafe extern "C" {
         h: *mut u32,
         rgba: *mut u8,
     ) -> bool;
+    fn sk_text_canvas(panel: Ptr, enabled: bool);
+    fn sk_style_text(
+        panel: Ptr,
+        text: *const c_char,
+        size: f64,
+        bold: bool,
+        rgb: u32,
+        w: *mut u32,
+        h: *mut u32,
+        rgba: *mut u8,
+    ) -> bool;
     fn sk_ime(
         panel: Ptr,
         enabled: bool,
@@ -93,6 +104,7 @@ unsafe extern "C" {
         font_size: f64,
         bold: bool,
         rgb: u32,
+        initial: *const c_char,
     );
 }
 
@@ -342,11 +354,37 @@ fn layout() -> Result<Vec<Display>> {
 
 struct Panel(Ptr);
 impl Panel {
-    fn text_texture(&self, ctx: &egui::Context, text: &str) -> Option<egui::TextureHandle> {
-        let text = std::ffi::CString::new(text).ok()?;
+    fn text_color(mark: &Mark) -> u32 {
+        let [r, g, b, _] = render::art::COLORS[mark.color].to_array();
+        u32::from_be_bytes([0, r, g, b])
+    }
+
+    fn text_texture(
+        &self,
+        ctx: &egui::Context,
+        mark: &Mark,
+        editing: bool,
+    ) -> Option<egui::TextureHandle> {
+        let text = std::ffi::CString::new(mark.text.as_str()).ok()?;
         let (mut w, mut h) = (0, 0);
         // 两次调用均在主线程。第二次绘制先核对尺寸，像素指针仅在调用期间有效。
-        if !unsafe { sk_draw_text(self.0, text.as_ptr(), &mut w, &mut h, std::ptr::null_mut()) } {
+        let draw = |w: &mut u32, h: &mut u32, pixels| unsafe {
+            if editing {
+                sk_draw_text(self.0, text.as_ptr(), w, h, pixels)
+            } else {
+                sk_style_text(
+                    self.0,
+                    text.as_ptr(),
+                    f64::from(mark.font.size),
+                    mark.font.bold,
+                    Self::text_color(mark),
+                    w,
+                    h,
+                    pixels,
+                )
+            }
+        };
+        if !draw(&mut w, &mut h, std::ptr::null_mut()) {
             return None;
         }
         platform::check_size((w, h)).ok()?;
@@ -354,20 +392,19 @@ impl Panel {
             return None;
         }
         let mut pixels = vec![0; w as usize * h as usize * 4];
-        if !unsafe { sk_draw_text(self.0, text.as_ptr(), &mut w, &mut h, pixels.as_mut_ptr()) } {
+        if !draw(&mut w, &mut h, pixels.as_mut_ptr()) {
             return None;
         }
         let image = egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &pixels);
         Some(ctx.load_texture("annotation", image, egui::TextureOptions::NEAREST))
     }
-    fn sync_editor(&self, sel: &Selection, view: View) {
+    fn sync_editor(&self, sel: &mut Selection, view: View, ctx: &egui::Context) {
         if let (Some(mark), Some(region)) = (&sel.draft, sel.region)
             && sel.editing_text()
         {
             let (x, y) = view.project_point(mark.points[0]);
             let (right, bottom) = view.project(region.x + region.width, region.y + region.height);
-            let [r, g, b, _] = render::art::COLORS[mark.color].to_array();
-            let rgb = u32::from_be_bytes([0, r, g, b]);
+            let initial = std::ffi::CString::new(mark.text.as_str()).unwrap_or_default();
             // AppKit 编辑框只在主线程存活，不持有 Rust 草稿指针。
             unsafe {
                 sk_ime(
@@ -379,11 +416,38 @@ impl Panel {
                     bottom,
                     f64::from(mark.font.size),
                     mark.font.bold,
-                    rgb,
+                    Self::text_color(mark),
+                    initial.as_ptr(),
                 )
             };
         } else {
-            unsafe { sk_ime(self.0, false, 0., 0., 0., 0., 0., false, 0) };
+            unsafe {
+                sk_ime(
+                    self.0,
+                    false,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    false,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+        }
+        let editing = sel.editing_text();
+        let canvas = sel.canvas_text().is_some_and(|mark| {
+            if mark.glyphs.is_none() && !mark.text.trim().is_empty() {
+                mark.glyphs = self
+                    .text_texture(ctx, mark, editing)
+                    .map(|glyphs| (glyphs, (view.image.0 as f64 / view.extent.0) as f32));
+            }
+            mark.glyphs.is_some()
+        });
+        if editing {
+            // 生成失败或输入法组合中时保留原生显示，不能让文字消失。
+            unsafe { sk_text_canvas(self.0, canvas) };
         }
     }
     fn cursor(&self, cursor: winit::window::CursorIcon) {
@@ -393,7 +457,7 @@ impl Panel {
             CursorIcon::EwResize => 2,
             CursorIcon::NwseResize => 3,
             CursorIcon::NeswResize => 4,
-            CursorIcon::Move => 5,
+            CursorIcon::Move | CursorIcon::Grab => 5,
             CursorIcon::Grabbing => 6,
             CursorIcon::Pointer => 7,
             CursorIcon::Default => 8,
@@ -902,29 +966,28 @@ impl Ui {
             s.button = (kind != 2).then_some(Action::SizeSlider);
             if let Some((value, hover)) = overlay.slider_change(p, kind == 2) {
                 let sel = &mut s.selection;
-                sel.set_size(value);
+                sel.slide_size(value, kind == 2);
                 sel.toolbar_hover = hover;
                 s.panel
                     .cursor(sel.cursor(view, p, display.scale, sel.toolbar_hover));
-                s.panel.sync_editor(sel, view);
+                s.panel.sync_editor(sel, view, &self.context);
                 return self.draw(i);
             }
             return Ok(());
         }
         let mut reset_others = false;
         let sel = &mut s.selection;
-        let commit_by_tool = kind == 2
-            && s.button == hit
-            && matches!(hit, Some(Action::Tool(_) | Action::Undo | Action::Redo));
+        let commit_by_tool = kind == 2 && s.button == hit && matches!(hit, Some(Action::Tool(_)));
         if (kind == 3 || (kind == 1 && hit.is_none()) || commit_by_tool)
             && sel.editing_text()
             && sel.preedit.is_empty()
             && let Some(draft) = sel.draft.as_mut()
+            && draft.glyphs.is_none()
             && !draft.text.trim().is_empty()
         {
             draft.glyphs = s
                 .panel
-                .text_texture(&self.context, &draft.text)
+                .text_texture(&self.context, draft, true)
                 .map(|glyphs| (glyphs, (view.image.0 as f64 / view.extent.0) as f32));
         }
         if kind == 0 {
@@ -952,7 +1015,11 @@ impl Ui {
                     if sel.region.is_none() && !sel.dragging() {
                         sel.hover = s.candidates.iter().copied().find(|r| r.contains(p));
                     }
-                    reset_others = sel.press(view, p, display.scale);
+                    reset_others = if text == "draw" {
+                        sel.press_new(view, p, display.scale)
+                    } else {
+                        sel.press(view, p, display.scale)
+                    };
                 }
             }
             2 => {
@@ -1004,28 +1071,39 @@ impl Ui {
             }
             7 if sel.editing_text() => {
                 sel.preedit.clear();
-                if let Some(d) = &mut sel.draft {
+                if let Some(d) = &mut sel.draft
+                    && d.text != text
+                {
+                    d.glyphs = None;
                     d.text.clear();
+                    sel.append_text(text);
                 }
-                sel.append_text(text);
             }
-            8 if sel.editing_text() => sel.preedit = text.into(),
+            8 if sel.editing_text() => {
+                sel.preedit = text.into();
+                if let Some(d) = &mut sel.draft {
+                    d.glyphs = None;
+                }
+            }
+            9 => sel.delete_selected(),
             _ => return Ok(()),
         }
         if matches!(kind, 1 | 2 | 6) {
             let hover = Overlay::from_size(display.size, display.scale, view, sel, target).hover(p);
             s.panel.cursor(sel.cursor(view, p, display.scale, hover));
         }
-        s.panel.sync_editor(sel, view);
+        s.panel.sync_editor(sel, view, &self.context);
         if reset_others {
             for other in 0..self.screens.len() {
                 if other != i {
                     let other_screen = &mut self.screens[other];
                     other_screen.selection.reset();
                     other_screen.button = None;
+                    let other_view = other_screen.view(&self.displays[other]);
                     other_screen.panel.sync_editor(
-                        &other_screen.selection,
-                        other_screen.view(&self.displays[other]),
+                        &mut other_screen.selection,
+                        other_view,
+                        &self.context,
                     );
                     self.draw(other)?;
                 }

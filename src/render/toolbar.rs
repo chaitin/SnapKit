@@ -101,7 +101,7 @@ impl<'a> Toolbar<'a> {
         };
         let right = sel.right().min(bounds.right()).max(bounds.left() + size.x);
         let main = Rect::from_min_size(pos2(right - size.x, y), size);
-        let tool = overlay.selection.tool;
+        let tool = overlay.selection.style_tool();
         let panel = (tool != Tool::Select).then(|| {
             let colors = !matches!(tool, Tool::Mosaic | Tool::Erase);
             let mut width = PAD * 2. + SLIDER + VALUE;
@@ -141,7 +141,7 @@ impl<'a> Toolbar<'a> {
 
     fn options(&self, panel: Rect) -> impl Iterator<Item = (Action, Rect)> + '_ {
         let s = self.overlay.scale;
-        let tool = self.overlay.selection.tool;
+        let tool = self.overlay.selection.style_tool();
         let colors = !matches!(tool, Tool::Mosaic | Tool::Erase);
         std::iter::once(Action::SizeSlider)
             .chain(tool.can_fill().then_some(Action::ToggleFill))
@@ -182,7 +182,7 @@ impl<'a> Toolbar<'a> {
 
     pub(super) fn slider_value(&self, x: f32) -> Option<u8> {
         let (start, end) = self.track(self.panel?);
-        let steps = self.overlay.selection.tool.size_steps();
+        let steps = self.overlay.selection.style_tool().size_steps();
         let fraction = ((x - start.x) / (end.x - start.x)).clamp(0., 1.);
         Some(steps[(fraction * (steps.len() - 1) as f32).round() as usize])
     }
@@ -275,7 +275,12 @@ impl<'a> Toolbar<'a> {
                             " · Selection too small"
                         }
                     }
-                    Action::Host(_) | Action::SaveAs | Action::Pin | Action::Scroll
+                    Action::Host(_)
+                    | Action::SaveAs
+                    | Action::Pin
+                    | Action::Scroll
+                    | Action::Undo
+                    | Action::Redo
                         if sel.editing_text() =>
                     {
                         if chinese {
@@ -292,7 +297,7 @@ impl<'a> Toolbar<'a> {
                 _ if !sel.enabled(action) => MUTED,
                 Action::Cancel => Color32::from_rgb(248, 82, 82),
                 Action::Confirm => GREEN,
-                Action::Tool(t) if t == sel.tool => GREEN,
+                Action::Tool(t) if t == sel.style_tool() => GREEN,
                 _ => INK,
             };
             icons::draw(p, action, rect.center(), ink, s);
@@ -308,14 +313,14 @@ impl<'a> Toolbar<'a> {
     fn paint_slider(&self, p: &egui::Painter, r: Rect, hover: bool) {
         let s = self.overlay.scale;
         let sel = self.overlay.selection;
-        let steps = sel.tool.size_steps();
+        let steps = sel.style_tool().size_steps();
         let value = sel.size_value();
         let index = steps.iter().position(|&n| n == value).unwrap_or(0);
         let last = (steps.len() - 1) as f32;
         let (start, end) = self.track(self.panel.unwrap());
         let thumb = start.lerp(end, index as f32 / last);
         let accent = Color32::from_rgb(0, 178, 120);
-        let text = sel.tool == Tool::Text;
+        let text = sel.style_tool() == Tool::Text;
         for (x, size) in [(r.left() + 8. * s, 11.), (r.right() - 9. * s, 16.)] {
             let at = pos2(x, r.center().y);
             if text {
@@ -372,14 +377,14 @@ impl<'a> Toolbar<'a> {
     fn paint_option(&self, p: &egui::Painter, action: Action, r: Rect, chinese: bool) {
         let s = self.overlay.scale;
         let sel = self.overlay.selection;
-        let filled = sel.tool.can_fill() && sel.filled;
+        let filled = sel.style_tool().can_fill() && sel.style_filled();
         let hover = sel.toolbar_hover == Some(action);
         if action == Action::SizeSlider {
             self.paint_slider(p, r, hover);
             return;
         }
         if action == Action::ToggleBold {
-            let selected = sel.font.bold;
+            let selected = sel.style_font().bold;
             separator(p, r.left() - GAP * s / 2., r, s);
             if selected || hover {
                 let bg = if selected {
@@ -413,7 +418,7 @@ impl<'a> Toolbar<'a> {
             return;
         }
         let square = |side| Rect::from_center_size(r.center(), egui::Vec2::splat(side * s));
-        if action == Action::SetColor(sel.color) {
+        if action == Action::SetColor(sel.style_color()) {
             p.rect_stroke(
                 square(22.),
                 4. * s,
@@ -469,7 +474,7 @@ impl<'a> Toolbar<'a> {
 
     fn label(&self, a: Action, chinese: bool) -> &'static str {
         let (zh, fallback) = match a {
-            Action::Tool(Tool::Select) => ("调整选区  1", "Select  1"),
+            Action::Tool(Tool::Select) => ("调整选区或标注  1", "Select region or annotation  1"),
             Action::Tool(Tool::Rectangle) => ("矩形  2", "Rectangle  2"),
             Action::Tool(Tool::Ellipse) => ("椭圆  3", "Ellipse  3"),
             Action::Tool(Tool::Arrow) => ("箭头  4", "Arrow  4"),
@@ -541,6 +546,35 @@ pub(super) fn hint(p: &egui::Painter, bounds: Rect, at: Pos2, text: &str, s: f32
 mod tests {
     use super::*;
     use crate::editor::Region;
+
+    #[test]
+    fn selected_shape_shows_its_own_options_while_select_stays_active() {
+        let size = (1200, 800);
+        let v = View::new(size, size, false);
+        let mut s = Selection::full(size);
+        s.action(Action::Tool(Tool::Rectangle));
+        s.begin(v, (40., 50.));
+        s.drag(v, (300., 220.));
+        s.release();
+        s.action(Action::Tool(Tool::Select));
+        s.begin(v, (120., 50.));
+        s.release();
+        let o = Overlay::from_size(size, 1., v, &s, Target::Png);
+        let bar = Toolbar::new(&o, o.projected(s.region.unwrap()));
+        let panel = bar.panel.unwrap();
+        let fill = bar
+            .options(panel)
+            .find(|(a, _)| *a == Action::ToggleFill)
+            .unwrap()
+            .1
+            .center();
+        let hit = o.hit((fill.x.into(), fill.y.into())).unwrap();
+        assert_eq!(hit, Action::ToggleFill);
+        s.action(hit);
+        assert!(s.marks[0].filled);
+        assert_eq!(s.tool, Tool::Select);
+        assert!(!s.filled);
+    }
 
     #[test]
     fn placed_and_hit_in_view_coordinates() {

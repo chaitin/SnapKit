@@ -177,7 +177,7 @@ impl Screen {
     fn slide(&mut self, view: View, point: Point, target: Target, released: bool) {
         let overlay = Overlay::new(&self.window, view, &self.selection, target);
         if let Some((value, hover)) = overlay.slider_change(point, released) {
-            self.selection.set_size(value);
+            self.selection.slide_size(value, released);
             self.selection.toolbar_hover = hover;
             self.sync_ime();
             self.window.request_redraw();
@@ -579,6 +579,7 @@ impl Session {
                 if !focused {
                     screen.pending_key = None;
                     screen.button_down = None;
+                    screen.selection.finish_slider();
                 }
             }
             WindowEvent::CloseRequested
@@ -660,6 +661,10 @@ impl Session {
                     return Ok(());
                 }
                 match event.logical_key {
+                    Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
+                        screen.selection.delete_selected();
+                        screen.window.request_redraw();
+                    }
                     Key::Character(ref key) => {
                         if let Some(action) = Action::shortcut(key, screen.modifiers.shift_key()) {
                             screen.selection.action(action);
@@ -773,10 +778,16 @@ impl Session {
                     }
                     if on_button.is_none()
                         && let Some(p) = point
-                        && screen
-                            .selection
-                            .press(view, p, screen.window.scale_factor())
                     {
+                        let scale = screen.window.scale_factor();
+                        let started = if screen.modifiers.alt_key() {
+                            screen.selection.press_new(view, p, scale)
+                        } else {
+                            screen.selection.press(view, p, scale)
+                        };
+                        if !started {
+                            return Ok(());
+                        }
                         if !self.first_input {
                             self.trace.screen("first_input", i);
                             self.first_input = true;

@@ -1,6 +1,8 @@
 use image::RgbaImage;
 use winit::window::CursorIcon;
 
+mod objects;
+
 pub type Point = (f64, f64);
 pub type Size = (u32, u32);
 pub const COLOR_COUNT: usize = 6;
@@ -187,12 +189,36 @@ pub struct Mark {
     pub glyphs: Option<(egui::TextureHandle, f32)>,
     pub filled: bool,
     pub text: String,
+    // 最近一次排版的尺寸（图像像素），用于匹配实际字形，而不是假设每个字符等宽。
+    pub text_size: std::cell::Cell<Point>,
+    // 橡皮、马赛克的实际覆盖网格。按图像坐标缓存，供绘制和命中共同使用。
+    pub cells: std::cell::OnceCell<Box<[(i32, i32)]>>,
 }
 
-#[derive(Clone, Copy)]
+// 只保留被修改的对象及原图层位置，不为每个操作复制整张画布。
+enum Change {
+    Remove(usize),
+    Insert(usize, Mark),
+    Replace(usize, Mark),
+}
+
+impl Change {
+    fn apply(self, marks: &mut Vec<Mark>) -> Self {
+        match self {
+            Self::Remove(i) => Self::Insert(i, marks.remove(i)),
+            Self::Insert(i, mark) => {
+                marks.insert(i, mark);
+                Self::Remove(i)
+            }
+            Self::Replace(i, mark) => Self::Replace(i, std::mem::replace(&mut marks[i], mark)),
+        }
+    }
+}
+
 enum Gesture {
     New(Point, Option<Region>),
     Adjust(Point, Region, i8, i8),
+    Object(Point, Box<Mark>, Option<(usize, usize)>),
     Draw,
 }
 
@@ -202,6 +228,18 @@ impl Region {
             && p.0 < (self.x + self.width) as f64
             && p.1 >= self.y as f64
             && p.1 < (self.y + self.height) as f64
+    }
+    // 像素和窗口命中仍为半开区间；标注端点可以落在选区最右、最下的边线上。
+    fn clamp_anchor(self, p: Point) -> Point {
+        (
+            p.0.clamp(self.x as f64, (self.x + self.width) as f64),
+            p.1.clamp(self.y as f64, (self.y + self.height) as f64),
+        )
+    }
+    fn contains_anchor(self, p: Point) -> bool {
+        // 视图缩放再反投影会有浮点误差，只容忍远小于一个图像像素的偏差。
+        let q = self.clamp_anchor(p);
+        (p.0 - q.0).abs().max((p.1 - q.1).abs()) < 1e-6
     }
     pub fn handles(self) -> impl Iterator<Item = (i8, i8, Point)> {
         [-1, 0, 1].into_iter().flat_map(move |i| {
@@ -260,7 +298,11 @@ pub struct Selection {
     pub font: TextStyle,
     pub filled: bool,
     pub marks: Vec<Mark>,
-    undone: Vec<Mark>,
+    selected: Option<usize>,
+    text_click: Option<(std::time::Instant, Point)>,
+    slider_start: Option<Mark>,
+    history: Vec<Change>,
+    undone: Vec<Change>,
     pub draft: Option<Mark>,
     pub preedit: String,
     pub portal_full: bool,
@@ -280,8 +322,10 @@ impl Selection {
         }
     }
     pub fn size_value(&self) -> u8 {
-        if self.tool == Tool::Text {
-            self.font.size
+        if self.style_tool() == Tool::Text {
+            self.style_font().size
+        } else if let Some(m) = self.selected_mark() {
+            (m.width / m.pixels_per_point.clamp(0.5, 4.)).round() as u8
         } else {
             self.stroke_width()
         }
@@ -293,7 +337,7 @@ impl Selection {
 
     pub fn set_size(&mut self, value: u8) {
         if self.enabled(Action::SizeSlider) {
-            self.action(if self.tool == Tool::Text {
+            self.action(if self.style_tool() == Tool::Text {
                 Action::SetFontSize(value)
             } else {
                 Action::SetWidth(value)
@@ -328,11 +372,6 @@ impl Selection {
         if !self.visible(action) {
             return false;
         }
-        let pending = || {
-            self.draft
-                .as_ref()
-                .is_some_and(|d| !d.text.trim().is_empty())
-        };
         match action {
             Action::Confirm => !self.editing_text(),
             Action::Host(_) | Action::Pin | Action::SaveAs => !self.editing_text(),
@@ -342,31 +381,36 @@ impl Selection {
                     && !self.editing_text()
                     && self.region.is_some_and(|r| r.width >= 64 && r.height >= 96)
             }
-            Action::Undo => pending() || !self.marks.is_empty(),
-            Action::Redo => !pending() && !self.undone.is_empty(),
+            // 重编时清空也是一笔待提交的修改。输入期间不能让全局历史隐式提交草稿。
+            Action::Undo => !self.editing_text() && !self.history.is_empty(),
+            Action::Redo => !self.editing_text() && !self.undone.is_empty(),
             Action::SetColor(i) => i < COLOR_COUNT,
-            Action::SizeSlider => self.tool != Tool::Select && self.preedit.is_empty(),
+            Action::SizeSlider => self.style_tool() != Tool::Select && self.preedit.is_empty(),
             Action::SetWidth(size) | Action::SetFontSize(size) => {
-                matches!(action, Action::SetFontSize(_)) == (self.tool == Tool::Text)
-                    && self.tool.size_steps().contains(&size)
+                matches!(action, Action::SetFontSize(_)) == (self.style_tool() == Tool::Text)
+                    && self.style_tool().size_steps().contains(&size)
             }
-            Action::ToggleBold => self.tool == Tool::Text,
-            Action::ToggleFill => self.tool.can_fill(),
+            Action::ToggleBold => self.style_tool() == Tool::Text,
+            Action::ToggleFill => self.style_tool().can_fill(),
             Action::Inert => false,
             _ => true,
         }
     }
     pub fn action(&mut self, action: Action) {
+        self.text_click = None;
+        if !matches!(action, Action::SetWidth(_) | Action::SetFontSize(_)) {
+            self.finish_slider();
+        }
         if self.dragging() || !self.enabled(action) {
             return;
         }
         self.toolbar_hover = None;
         let action = match action {
-            Action::Color => Action::SetColor((self.color + 1) % COLOR_COUNT),
+            Action::Color => Action::SetColor((self.style_color() + 1) % COLOR_COUNT),
             Action::SizeSlider => return,
             Action::Width => {
-                let text = self.tool == Tool::Text;
-                let steps = self.tool.size_steps();
+                let text = self.style_tool() == Tool::Text;
+                let steps = self.style_tool().size_steps();
                 let next = steps
                     .iter()
                     .copied()
@@ -380,6 +424,9 @@ impl Selection {
             }
             other => other,
         };
+        if self.update_selected(action) {
+            return;
+        }
         // 参数直接作用于未提交的文字，保留起笔时的视图缩放比例。
         match action {
             Action::SetColor(i) => {
@@ -397,7 +444,8 @@ impl Selection {
                 }
             }
             Action::ToggleFill => self.filled = !self.filled,
-            _ => self.commit_text(),
+            Action::Tool(_) => self.commit_text(),
+            _ => {}
         }
         match action {
             Action::SetFontSize(_) | Action::ToggleBold => {
@@ -405,15 +453,20 @@ impl Selection {
                     draft.font = self.font;
                 }
             }
-            Action::Tool(tool) => self.tool = tool,
+            Action::Tool(tool) => {
+                self.selected = None;
+                self.tool = tool;
+            }
             Action::Undo => {
-                if let Some(m) = self.marks.pop() {
-                    self.undone.push(m)
+                self.selected = None;
+                if let Some(change) = self.history.pop() {
+                    self.undone.push(change.apply(&mut self.marks));
                 }
             }
             Action::Redo => {
-                if let Some(m) = self.undone.pop() {
-                    self.marks.push(m)
+                self.selected = None;
+                if let Some(change) = self.undone.pop() {
+                    self.history.push(change.apply(&mut self.marks));
                 }
             }
             _ => {}
@@ -442,12 +495,45 @@ impl Selection {
     }
     fn commit(&mut self) {
         if let Some(mark) = self.draft.take() {
+            if let Some(i) = self.selected {
+                let old = &self.marks[i];
+                if (mark.text.as_str(), mark.color, mark.font)
+                    == (old.text.as_str(), old.color, old.font)
+                {
+                    return;
+                }
+                let change = if mark.text.trim().is_empty() {
+                    self.selected = None;
+                    Change::Remove(i)
+                } else {
+                    Change::Replace(i, mark)
+                };
+                let inverse = change.apply(&mut self.marks);
+                self.record(inverse);
+                return;
+            }
             if mark.tool == Tool::Text && mark.text.trim().is_empty() {
                 return;
             }
+            // 绘图工具中单击空白处只取消选择，不提交零长度对象或清掉重做栈。
+            if mark.tool.can_fill() || mark.tool == Tool::Arrow {
+                let [a, b] = mark.points.as_slice() else {
+                    return;
+                };
+                if a == b || (mark.tool.can_fill() && (a.0 == b.0 || a.1 == b.1)) {
+                    return;
+                }
+            }
+            self.record(Change::Remove(self.marks.len()));
             self.marks.push(mark);
-            self.undone.clear();
         }
+    }
+    fn record(&mut self, inverse: Change) {
+        if self.history.len() == 256 {
+            self.history.remove(0);
+        }
+        self.history.push(inverse);
+        self.undone.clear();
     }
     fn handle(&self, view: View, p: Point, scale: f64) -> Option<(i8, i8)> {
         if self.tool != Tool::Select {
@@ -466,8 +552,11 @@ impl Selection {
             .map(|(_, edge)| edge)
     }
     pub fn cursor(&self, view: View, p: Point, scale: f64, hit: Option<Action>) -> CursorIcon {
-        let edge = match self.gesture {
-            Some(Gesture::Adjust(_, _, i, j)) => Some((i, j)),
+        let edge = match &self.gesture {
+            Some(Gesture::Adjust(_, _, i, j)) => Some((*i, *j)),
+            Some(Gesture::Object(_, m, grip)) => {
+                return grip.map_or(CursorIcon::Grabbing, |g| m.grip_cursor(g));
+            }
             Some(_) => return CursorIcon::Crosshair,
             None => {
                 if let Some(a) = hit {
@@ -480,7 +569,17 @@ impl Selection {
                         CursorIcon::Default
                     };
                 }
-                self.handle(view, p, scale)
+                if let Some(grip) = self.grip_at(view, p, scale) {
+                    return self.selected_mark().unwrap().grip_cursor(grip);
+                }
+                let crop_handle = self.handle(view, p, scale);
+                if crop_handle.is_none()
+                    && let Some(at) = view.pixel(p)
+                    && self.object_at(view, at, scale).is_some()
+                {
+                    return CursorIcon::Grab;
+                }
+                crop_handle
             }
         };
         match edge {
@@ -491,7 +590,7 @@ impl Selection {
             Some(_) => CursorIcon::NeswResize,
             None if self
                 .region
-                .is_some_and(|r| view.pixel(p).is_some_and(|pt| r.contains(pt))) =>
+                .is_some_and(|r| view.pixel(p).is_some_and(|pt| r.contains_anchor(pt))) =>
             {
                 match self.tool {
                     Tool::Text => CursorIcon::Text,
@@ -507,6 +606,14 @@ impl Selection {
         self.press(view, p, 1.)
     }
     pub fn press(&mut self, view: View, p: Point, scale: f64) -> bool {
+        self.press_at(view, p, scale, false)
+    }
+    // 按住 Alt / Option 允许在图形上叠画，不需要先把已有标注移开。
+    pub fn press_new(&mut self, view: View, p: Point, scale: f64) -> bool {
+        self.press_at(view, p, scale, self.tool != Tool::Select)
+    }
+    fn press_at(&mut self, view: View, p: Point, scale: f64, force_draw: bool) -> bool {
+        self.finish_slider();
         let Some(at) = view.pixel(p) else {
             return false;
         };
@@ -522,19 +629,54 @@ impl Selection {
             return true;
         }
         if let Some(r) = self.region {
-            if let Some((i, j)) = self.handle(view, p, scale) {
+            let click = self.text_click.take();
+            let grip = self.grip_at(view, p, scale);
+            let previous = self.selected.take();
+            // 已选对象的蓝色控制点优先；其余位置保留绿色选区手柄的拖动语义。
+            if grip.is_none()
+                && let Some((i, j)) = self.handle(view, p, scale)
+            {
                 self.portal_full = false;
                 self.gesture = Some(Gesture::Adjust(at, r, i, j));
                 return true;
             }
-            if r.contains(at) && self.tool != Tool::Select {
+            if !force_draw
+                && let Some(i) = grip
+                    .and(previous)
+                    .or_else(|| self.object_at(view, at, scale))
+            {
+                self.selected = Some(i);
+                if self.marks[i].tool == Tool::Text {
+                    if previous == Some(i)
+                        && click.is_some_and(|(time, pos)| {
+                            time.elapsed() <= std::time::Duration::from_millis(500)
+                                && (pos.0 - p.0).hypot(pos.1 - p.1) <= 5. * scale
+                        })
+                    {
+                        let mut d = self.marks[i].clone();
+                        #[cfg(target_os = "macos")]
+                        {
+                            d.glyphs = None;
+                        }
+                        d.text_size = Default::default();
+                        self.draft = Some(d);
+                        return true;
+                    }
+                    self.text_click = Some((std::time::Instant::now(), p));
+                }
+                self.gesture = Some(Gesture::Object(at, Box::new(self.marks[i].clone()), grip));
+                return true;
+            }
+            // 叠画可以从控制点伸出选区的部分起笔，不能误入下面的重选分支。
+            let inside = r.contains_anchor(at);
+            if (inside || (force_draw && grip.is_some())) && self.tool != Tool::Select {
                 if self.marks.len() >= 256 {
                     return false;
                 }
                 let pixels_per_point = (scale * view.image.0 as f64 / view.extent.0) as f32;
                 self.draft = Some(Mark {
                     tool: self.tool,
-                    points: vec![at],
+                    points: vec![r.clamp_anchor(at)],
                     color: self.color,
                     width: f32::from(self.stroke_width()) * pixels_per_point.clamp(0.5, 4.),
                     font: self.font,
@@ -543,16 +685,18 @@ impl Selection {
                     glyphs: None,
                     filled: self.tool.can_fill() && self.filled,
                     text: String::new(),
+                    text_size: Default::default(),
+                    cells: Default::default(),
                 });
                 if self.tool != Tool::Text {
                     self.gesture = Some(Gesture::Draw);
                 }
                 return true;
             }
-            if self.long_image && self.portal_full {
-                return false;
+            if self.portal_full && (self.long_image || previous.is_some()) {
+                return previous.is_some();
             }
-            if r.contains(at) && !self.portal_full {
+            if inside && !self.portal_full {
                 self.gesture = Some(Gesture::Adjust(at, r, 0, 0));
                 return true;
             }
@@ -572,22 +716,31 @@ impl Selection {
         let Some(mut b) = view.pixel(p) else {
             return;
         };
-        match self.gesture {
-            Some(Gesture::New(a, _)) => self.region = Region::between(a, b, view.image),
+        match &self.gesture {
+            Some(Gesture::New(a, _)) => self.region = Region::between(*a, b, view.image),
             Some(Gesture::Adjust(a, r, i, j)) => {
-                self.region = Some(r.adjusted((b.0 - a.0, b.1 - a.1), (i, j), view.image))
+                self.region = Some(r.adjusted((b.0 - a.0, b.1 - a.1), (*i, *j), view.image))
+            }
+            Some(Gesture::Object(a, original, grip)) => {
+                let mark = &mut self.marks[self.selected.unwrap()];
+                let delta = (b.0 - a.0, b.1 - a.1);
+                if let Some(corner) = grip {
+                    mark.resize_from(original, delta, self.region.unwrap(), *corner);
+                } else {
+                    mark.move_from(original, delta, self.region.unwrap());
+                }
             }
             Some(Gesture::Draw) => {
                 let Some(d) = &mut self.draft else {
                     return;
                 };
                 let r = self.region.unwrap();
-                b.0 = b.0.clamp(r.x as f64, (r.x + r.width) as f64);
-                b.1 = b.1.clamp(r.y as f64, (r.y + r.height) as f64);
+                b = r.clamp_anchor(b);
                 if matches!(d.tool, Tool::Pen | Tool::Mosaic | Tool::Erase) {
                     let a = d.points.last().unwrap();
                     if d.points.len() < 4096 && (a.0 - b.0).hypot(a.1 - b.1) >= 1. {
                         d.points.push(b);
+                        d.cells.take();
                     }
                 } else {
                     d.points.truncate(1);
@@ -600,6 +753,13 @@ impl Selection {
     pub fn release(&mut self) {
         match self.gesture.take() {
             Some(Gesture::Draw) => self.commit(),
+            Some(Gesture::Object(_, original, _)) => {
+                let i = self.selected.unwrap();
+                if self.marks[i].points != original.points {
+                    self.text_click = None;
+                    self.record(Change::Replace(i, *original));
+                }
+            }
             Some(Gesture::New(_, snap)) if self.region.is_none() => self.region = snap,
             _ => {}
         }
@@ -821,6 +981,36 @@ mod tests {
         s.release();
         s.action(Action::Redo);
         assert!(s.marks.is_empty());
+    }
+
+    #[test]
+    fn change_history_restores_layers_and_invalidates_redo_on_new_draw() {
+        let view = View::new((400, 300), (400, 300), false);
+        let mut s = Selection::full(view.image);
+        s.action(Action::Tool(Tool::Text));
+        for text in ["一", "二", "三"] {
+            s.begin(view, (35., 50.));
+            s.append_text(text);
+            s.commit_text();
+        }
+        let mut revised = s.marks[0].clone();
+        revised.text = "新".into();
+        let inverse = Change::Replace(0, revised).apply(&mut s.marks);
+        s.record(inverse);
+        let inverse = Change::Remove(1).apply(&mut s.marks);
+        s.record(inverse);
+        let order = |s: &Selection| s.marks.iter().map(|m| m.text.as_str()).collect::<String>();
+        assert_eq!(order(&s), "新三");
+        s.action(Action::Undo);
+        assert_eq!(order(&s), "新二三");
+        s.action(Action::Undo);
+        assert_eq!(order(&s), "一二三");
+        s.action(Action::Redo);
+        assert_eq!(order(&s), "新二三");
+        s.begin(view, (80., 80.));
+        s.append_text("四");
+        s.commit_text();
+        assert!(!s.enabled(Action::Redo));
     }
 
     #[test]

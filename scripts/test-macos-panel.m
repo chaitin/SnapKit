@@ -28,7 +28,7 @@ int main(void) { @autoreleasepool {
     for (int i=0; i<30 && NSApp.keyWindow!=panel; i++) drain();
     assert(panel.keyWindow && panel.visible);
     [panel makeFirstResponder:nil];
-    sk_ime(raw,true,100,100,600,320,16,false,0xff0000);
+    sk_ime(raw,true,100,100,600,320,16,false,0xff0000,NULL);
     SnapKitTextEditor *editor=view.editor;
     assert(editor && panel.firstResponder==editor && editor.inputContext);
     NSEvent *key=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
@@ -46,7 +46,7 @@ int main(void) { @autoreleasepool {
     assert(!editor.hasMarkedText && [received isEqualToString:@"ab中"]);
     int coverage[2]={0};
     for(int bold=0;bold<2;bold++) {
-        sk_ime(raw,true,100,100,600,320,24,bold,0xff0000);
+        sk_ime(raw,true,100,100,600,320,24,bold,0xff0000,NULL);
         assert(editor.font.pointSize==24 && [editor.string isEqualToString:@"ab中"]);
         uint32_t w=0,h=0;
         assert(sk_draw_text(raw,"ab中",&w,&h,NULL));
@@ -65,7 +65,55 @@ int main(void) { @autoreleasepool {
     drain();
     assert([editor.string isEqualToString:[prefix stringByAppendingString:@"𠀀"]]);
     assert([received isEqualToString:editor.string]);
-    sk_ime(raw,false,0,0,0,0,0,false,0);
+    sk_ime(raw,false,0,0,0,0,0,false,0,NULL);
+    sk_ime(raw,true,100,100,600,320,16,false,0xff0000,"原文字");
+    drain();
+    assert([view.editor.string isEqualToString:@"原文字"] && [received isEqualToString:@"原文字"]);
+    assert(view.editor.selectedRange.location==3);
+    [view.editor insertText:@"新" replacementRange:NSMakeRange(NSNotFound,0)];
+    sk_ime(raw,true,100,100,600,320,24,true,0x0000ff,"原文字");
+    drain();
+    assert([received isEqualToString:@"原文字新"] && view.editor.font.pointSize==24);
+    [view.editor deleteBackward:nil];
+    drain();
+    assert([received isEqualToString:@"原文字"]);
+    sk_ime(raw,false,0,0,0,0,0,false,0,NULL);
+    // 在选区右下角提交文字，再移到中央：原位图不能只有边缘的几个像素。
+    uint32_t edgeW=0,edgeH=0,fullW=0,fullH=0;
+    sk_ime(raw,true,580,310,600,320,24,false,0xff0000,"移动文字");
+    drain();
+    assert(sk_draw_text(raw,"移动文字",&edgeW,&edgeH,NULL));
+    uint8_t *edge=calloc((size_t)edgeW*edgeH,4);
+    assert(edge && sk_draw_text(raw,"移动文字",&edgeW,&edgeH,edge));
+    sk_ime(raw,false,0,0,0,0,0,false,0,NULL);
+    sk_ime(raw,true,60,50,600,320,24,false,0xff0000,"移动文字");
+    drain();
+    assert(sk_draw_text(raw,"移动文字",&fullW,&fullH,NULL));
+    fprintf(stderr,"边缘位图=%ux%u，中央位图=%ux%u\n",edgeW,edgeH,fullW,fullH);
+    assert(edgeW==fullW && edgeH==fullH);
+    uint8_t *full=calloc((size_t)fullW*fullH,4);
+    assert(full && sk_draw_text(raw,"移动文字",&fullW,&fullH,full));
+    assert(!memcmp(edge,full,(size_t)fullW*fullH*4));
+    BOOL visibleTail=NO;
+    for(size_t y=0;y<edgeH;y++) for(size_t x=edgeW/2;x<edgeW;x++)
+        if(edge[(y*edgeW+x)*4+3]) visibleTail=YES;
+    assert(visibleTail);
+    sk_text_canvas(raw,true);
+    memset(edge,0,(size_t)edgeW*edgeH*4);
+    assert(sk_draw_text(raw,"移动文字",&edgeW,&edgeH,edge));
+    assert(!memcmp(edge,full,(size_t)fullW*fullH*4));
+    sk_text_canvas(raw,false);
+    free(edge);
+    sk_ime(raw,false,0,0,0,0,0,false,0,NULL);
+    uint32_t styledW=0,styledH=0;
+    assert(sk_style_text(raw,"移动文字",24,false,0xff0000,&styledW,&styledH,NULL));
+    assert(styledW==fullW && styledH==fullH);
+    uint8_t *styled=calloc((size_t)styledW*styledH,4);
+    assert(styled && sk_style_text(raw,"移动文字",24,false,0xff0000,&styledW,&styledH,styled));
+    assert(!memcmp(styled,full,(size_t)fullW*fullH*4));
+    assert(sk_style_text(raw,"移动文字",24,true,0x0000ff,&styledW,&styledH,NULL));
+    assert(!view.editor && panel.firstResponder==view);
+    free(styled);free(full);
     assert(panel.firstResponder==view && !view.editor);
     sk_close(raw);
     panel=nil;

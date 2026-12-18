@@ -1,7 +1,6 @@
 use super::*;
 use crate::editor::{Mark, Region, Tool};
 use egui::{Mesh, Shape};
-use std::collections::BTreeSet;
 
 // shadcn/ui colors 的 OKLCH 色值转换为 sRGB；色块、预览和导出共用。
 pub(crate) const COLORS: [Color32; crate::editor::COLOR_COUNT] = [
@@ -22,7 +21,7 @@ pub(super) fn arrow(p: &egui::Painter, start: Pos2, tip: Pos2, width: f32, color
     let dir = delta / len;
     let normal = vec2(-dir.y, dir.x);
     // 短箭头保留箭身，长箭头限制头部大小；所有长度都随视图等比缩放。
-    let head = (len * 0.08 + width * 8.5).min(width * 24.).min(len * 0.44);
+    let head = Mark::arrow_head(len, width);
     let base = tip - dir * head;
     let wing = normal * (head * 0.39);
     let neck = normal * (head * 0.145);
@@ -44,37 +43,10 @@ pub(super) fn arrow(p: &egui::Painter, start: Pos2, tip: Pos2, width: f32, color
 // 马赛克和橡皮都只从不可变原图采样。网格锚点固定在整张图的左上角，移动选框不改变笔迹。
 fn stamp(p: &egui::Painter, texture: TextureId, v: View, m: &Mark, region: Region) {
     let erase = m.tool == Tool::Erase;
-    let step = (m.width * if erase { 1. } else { 3. }).round().max(3.) as f64;
-    let radius = if erase { 3 } else { 1 };
-    let mut cells = BTreeSet::new();
-    let mut last = m.points[0];
-    for &point in &m.points {
-        let dx = point.0 - last.0;
-        let dy = point.1 - last.1;
-        let steps = (dx.hypot(dy) / step * 2.).ceil().max(1.) as usize;
-        for n in 1..=steps {
-            let t = n as f64 / steps as f64;
-            let x = ((last.0 + t * dx) / step).floor() as i32;
-            let y = ((last.1 + t * dy) / step).floor() as i32;
-            for i in -radius..=radius {
-                for j in -radius..=radius {
-                    if i * i + j * j <= radius * radius + 1 {
-                        cells.insert((x + i, y + j));
-                    }
-                }
-            }
-            if cells.len() >= 32768 {
-                break;
-            }
-        }
-        if cells.len() >= 32768 {
-            break;
-        }
-        last = point;
-    }
+    let step = m.stamp_step();
     let mut mesh = Mesh::with_texture(texture);
     let (w, h) = (v.image.0 as f64, v.image.1 as f64);
-    for (i, j) in cells {
+    for &(i, j) in m.stamp_cells() {
         let (x, y) = (i as f64 * step, j as f64 * step);
         let (r, b) = (
             (x + step).min(f64::from(region.x + region.width)),
@@ -110,7 +82,7 @@ pub(super) fn artwork(p: &egui::Painter, texture: TextureId, v: View, s: &Select
         pos(v.project(region.x + region.width, region.y + region.height)),
     ));
     let xy = |pt: Point| pos(v.project_point(pt));
-    for m in s.marks.iter().chain(s.draft.iter()) {
+    for m in s.visible_marks() {
         let a = xy(m.points[0]);
         let b = xy(*m.points.last().unwrap());
         let rect = Rect::from_two_pos(a, b);
@@ -175,6 +147,11 @@ pub(super) fn artwork(p: &egui::Painter, texture: TextureId, v: View, s: &Select
                     * m.pixels_per_point
                     * (v.extent.0 / v.image.0 as f64) as f32;
                 let galley = p.layout_no_wrap(text, fonts::id(size, m.font.bold), color);
+                let extent = galley.size();
+                m.text_size.set((
+                    f64::from(extent.x) * v.image.0 as f64 / v.extent.0,
+                    f64::from(extent.y) * v.image.1 as f64 / v.extent.1,
+                ));
                 p.galley(a, galley, color);
             }
             Tool::Mosaic | Tool::Erase => stamp(&p, texture, v, m, region),
@@ -487,6 +464,8 @@ fn export_pixels() {
         glyphs: None,
         filled: false,
         text: String::new(),
+        text_size: Default::default(),
+        cells: Default::default(),
     };
     s.marks.push(mark.clone());
     let image = compose(&ctx, &gpu, texture, source.dimensions(), &s, r).unwrap();
@@ -535,7 +514,8 @@ fn export_pixels() {
             if fill {
                 s.action(Action::ToggleFill);
             }
-            s.begin(v, (30., 35.));
+            // 第二轮从已有轮廓上叠画，显式请求新图形。
+            s.press_new(v, (30., 35.), 1.);
             s.drag(v, (90., 75.));
             s.release();
             let image = compose(&ctx, &gpu, texture, source.dimensions(), &s, r).unwrap();
@@ -580,6 +560,73 @@ fn export_pixels() {
     assert_eq!(image.get_pixel(515, 262).0, yellow);
     for x in 100..584 {
         assert_eq!(image.get_pixel(x, 240).0, yellow);
+    }
+
+    // 改第一支箭头的端点，再修改文字。撤销文字后不回退箭头，不把蓝色控制点写进 PNG。
+    s.action(Action::Tool(Tool::Text));
+    s.begin(v, (40., 305.));
+    s.append_text("SnapKit");
+    s.commit_text();
+    s.action(Action::Tool(Tool::Select));
+    s.begin(v, (300., 240.));
+    s.release();
+    s.begin(v, (590., 240.));
+    s.drag(v, (650., 240.));
+    s.release();
+    let ctx = fonts::context();
+    fonts::prepare(&ctx, &s);
+    let overlay = Overlay::from_size(size, 1., v, &s, Target::Png);
+    let preview = render_image(&ctx, &gpu, size, |p| overlay.paint(p, texture)).unwrap();
+    let edited = compose(&ctx, &gpu, texture, size, &s, s.region.unwrap()).unwrap();
+    assert_ne!(preview.get_pixel(650, 240), edited.get_pixel(650, 240));
+    assert_eq!(edited.get_pixel(650, 240), base.get_pixel(650, 240));
+    assert_eq!(edited.get_pixel(610, 240).0, yellow);
+    for _ in 0..2 {
+        s.begin(v, (65., 315.));
+        s.release();
+    }
+    assert!(s.editing_text());
+    s.append_text(" 2");
+    s.commit_text();
+    assert_ne!(
+        compose(&ctx, &gpu, texture, size, &s, s.region.unwrap()).unwrap(),
+        edited
+    );
+    s.action(Action::Undo);
+    assert_eq!(
+        compose(&ctx, &gpu, texture, size, &s, s.region.unwrap()).unwrap(),
+        edited
+    );
+
+    // 从矩形露出的部分重编下层文字。编辑中和提交后的遮挡关系要完全一致。
+    let mut layered = Selection::full(size);
+    layered.action(Action::Tool(Tool::Text));
+    layered.action(Action::SetFontSize(32));
+    layered.begin(v, (40., 100.));
+    layered.append_text("SnapKit ABCD");
+    layered.commit_text();
+    layered.action(Action::Tool(Tool::Rectangle));
+    layered.action(Action::SetColor(2));
+    layered.action(Action::ToggleFill);
+    layered.begin(v, (80., 60.));
+    layered.drag(v, (370., 210.));
+    layered.release();
+    let before = compose(&ctx, &gpu, texture, size, &layered, layered.region.unwrap()).unwrap();
+    for _ in 0..2 {
+        layered.begin(v, (52., 112.));
+        layered.release();
+    }
+    assert!(layered.editing_text());
+    layered.append_text(" EFG");
+    let overlay = Overlay::from_size(size, 1., v, &layered, Target::Png);
+    let preview = render_image(&ctx, &gpu, size, |p| overlay.paint(p, texture)).unwrap();
+    layered.commit_text();
+    let after = compose(&ctx, &gpu, texture, size, &layered, layered.region.unwrap()).unwrap();
+    for y in 85..155 {
+        for x in 85..350 {
+            assert_eq!(before.get_pixel(x, y), preview.get_pixel(x, y));
+            assert_eq!(after.get_pixel(x, y), preview.get_pixel(x, y));
+        }
     }
 
     // 用同一段中英混排文本比较预览和实际导出，避开工具栏及选区边界。

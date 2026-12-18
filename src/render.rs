@@ -336,7 +336,7 @@ impl<'a> Overlay<'a> {
                 p.rect_stroke(sel, 0., border, StrokeKind::Inside);
             } else {
                 p.rect_stroke(sel, 0., border, StrokeKind::Outside);
-                if self.selection.tool == Tool::Select {
+                if self.selection.tool == Tool::Select && !self.selection.editing_text() {
                     for (_, _, handle) in r.handles() {
                         let at = pos(view.project_point(handle));
                         p.circle(
@@ -344,6 +344,32 @@ impl<'a> Overlay<'a> {
                             4. * scale,
                             Color32::WHITE,
                             Stroke::new(1.5 * scale, toolbar::GREEN),
+                        );
+                    }
+                }
+                // 编辑手柄只在预览层绘制，不能进入 artwork / PNG。
+                if let Some(mark) = self.selection.selected_mark() {
+                    let active = p.with_clip_rect(sel.expand(5. * scale));
+                    let stroke = Stroke::new(1.5 * scale, Color32::from_rgb(24, 126, 246));
+                    if mark.tool.can_fill() || mark.tool == Tool::Text {
+                        let (a, b) = mark.bounds();
+                        let rect = Rect::from_two_pos(
+                            pos(view.project_point(a)),
+                            pos(view.project_point(b)),
+                        );
+                        active.rect_stroke(
+                            rect,
+                            0.,
+                            Stroke::new(scale, stroke.color),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    for (_, at) in mark.grips() {
+                        active.circle(
+                            pos(view.project_point(at)),
+                            4. * scale,
+                            Color32::WHITE,
+                            stroke,
                         );
                     }
                 }

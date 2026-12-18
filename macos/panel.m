@@ -67,6 +67,19 @@ bool sk_focus_changed(void *ptr) {
 - (void)emit:(int)kind at:(NSPoint)pt text:(NSString *)text;
 @end
 
+// 修改非顶层文字时将字形交给画布合成，AppKit 仍负责光标、选词和输入法。
+@interface SnapKitTextLayout : NSLayoutManager
+@property BOOL canvas;
+@end
+@implementation SnapKitTextLayout
+- (void)drawGlyphsForGlyphRange:(NSRange)range atPoint:(NSPoint)origin {
+    if (!self.canvas || self.firstTextView.hasMarkedText) [super drawGlyphsForGlyphRange:range atPoint:origin];
+}
+- (void)drawSnapshot:(NSRange)range atPoint:(NSPoint)origin {
+    [super drawGlyphsForGlyphRange:range atPoint:origin];
+}
+@end
+
 // 让系统文本控件处理输入源、组合区、选词、光标和退格。Rust 只接收已确认的整段文字。
 @interface SnapKitTextEditor : NSTextView
 @property (weak) SnapKitMetalView *owner;
@@ -164,13 +177,15 @@ static NSString *normalizedText(NSString *value) {
 - (void)mouseDown:(NSEvent *)e {
     [self.window makeKeyWindow];
     if (!self.editor) [self.window makeFirstResponder:self];
-    [self point:e kind:Down];
+    [self emit:Down at:e.locationInWindow text:(e.modifierFlags & NSEventModifierFlagOption) ? @"draw" : nil];
 }
 - (void)mouseUp:(NSEvent *)e {[self point:e kind:Up];}
 - (void)rightMouseDown:(NSEvent *)e {[self point:e kind:Cancel];}
 - (void)cancelCapture:(NSNotification *)note {[self emit:Cancel at:NSZeroPoint text:nil];}
 - (void)keyDown:(NSEvent *)e {
-    if(e.keyCode==36 || e.keyCode==76 || e.keyCode==53){
+    if(e.keyCode==51 || e.keyCode==117){
+        if (!self.editor && !e.isARepeat) [self emit:Delete at:NSZeroPoint text:nil];
+    } else if(e.keyCode==36 || e.keyCode==76 || e.keyCode==53){
         if(!e.isARepeat)[self emit:e.keyCode==53?Escape:Confirm at:NSZeroPoint text:nil];
     } else if (!e.isARepeat) {
         NSString *key=e.charactersIgnoringModifiers.lowercaseString;
@@ -332,7 +347,31 @@ void sk_cursor(void *ptr,int kind) {
     [panel invalidateCursorRectsForView:view];
     [view.toolCursor set];
 }
-void sk_ime(void *ptr,bool enabled,double x,double y,double right,double bottom,double size,bool bold,uint32_t rgb){
+static SnapKitTextEditor *makeTextEditor(NSRect rect) {
+    SnapKitTextEditor *editor=[[SnapKitTextEditor alloc] initWithFrame:rect];
+    [editor.textContainer replaceLayoutManager:[SnapKitTextLayout new]];
+    editor.richText=NO;
+    editor.drawsBackground=NO;
+    editor.textContainerInset=NSZeroSize;
+    editor.textContainer.lineFragmentPadding=0;
+    editor.textContainer.widthTracksTextView=NO;
+    editor.textContainer.containerSize=NSMakeSize(CGFLOAT_MAX,CGFLOAT_MAX);
+    editor.horizontallyResizable=NO;
+    editor.verticallyResizable=NO;
+    return editor;
+}
+static NSColor *textInk(uint32_t rgb) {
+    return [NSColor colorWithSRGBRed:((rgb>>16)&255)/255.0 green:((rgb>>8)&255)/255.0 blue:(rgb&255)/255.0 alpha:1];
+}
+void sk_text_canvas(void *ptr,bool enabled) {
+    SnapKitMetalView *view=(SnapKitMetalView *)[(__bridge NSPanel *)ptr contentView];
+    SnapKitTextLayout *layout=(SnapKitTextLayout *)view.editor.layoutManager;
+    if (layout.canvas!=enabled) {
+        layout.canvas=enabled;
+        view.editor.needsDisplay=YES;
+    }
+}
+void sk_ime(void *ptr,bool enabled,double x,double y,double right,double bottom,double size,bool bold,uint32_t rgb,const char *initial){
     NSPanel *panel=(__bridge NSPanel *)ptr;
     SnapKitMetalView *view=(SnapKitMetalView *)panel.contentView;
     SnapKitTextEditor *editor=view.editor;
@@ -348,25 +387,22 @@ void sk_ime(void *ptr,bool enabled,double x,double y,double right,double bottom,
     CGFloat scale=panel.backingScaleFactor;
     if (!editor) {
         NSRect rect=NSMakeRect(x/scale,y/scale,10,MIN(ceil(size*1.5),MAX(1,(bottom-y)/scale)));
-        editor=[[SnapKitTextEditor alloc] initWithFrame:rect];
+        editor=makeTextEditor(rect);
         editor.widthLimit=MAX(1,(right-x)/scale);
-        editor.richText=NO;
-        editor.drawsBackground=NO;
-        editor.textContainerInset=NSZeroSize;
-        editor.textContainer.lineFragmentPadding=0;
-        editor.textContainer.widthTracksTextView=NO;
-        editor.textContainer.containerSize=NSMakeSize(CGFLOAT_MAX,CGFLOAT_MAX);
-        editor.horizontallyResizable=NO;
-        editor.verticallyResizable=NO;
         editor.automaticTextReplacementEnabled=NO;
         editor.automaticSpellingCorrectionEnabled=NO;
         editor.automaticQuoteSubstitutionEnabled=NO;
         editor.wantsLayer=YES;
+        // 只在重新打开编辑器时回填。后续同步样式不能覆盖正在输入的文字或组合区。
+        if (initial && *initial) {
+            editor.string=[NSString stringWithUTF8String:initial];
+            editor.selectedRange=NSMakeRange(editor.string.length,0);
+        }
         view.editor=editor;
         [view addSubview:editor];
     }
     if (!editor.hasMarkedText) {
-        NSColor *ink=[NSColor colorWithSRGBRed:((rgb>>16)&255)/255.0 green:((rgb>>8)&255)/255.0 blue:(rgb&255)/255.0 alpha:1];
+        NSColor *ink=textInk(rgb);
         NSFont *font=[NSFont systemFontOfSize:size weight:bold?NSFontWeightBold:NSFontWeightRegular];
         if (![editor.font isEqual:font]) {
             editor.font=font;
@@ -386,12 +422,11 @@ void sk_ime(void *ptr,bool enabled,double x,double y,double right,double bottom,
     [editor syncText];
 }
 // 复用编辑框已经排好的字形；只绘制字形，不截取插入点、选区背景和输入法界面。
-bool sk_draw_text(void *ptr, const char *text, uint32_t *w, uint32_t *h, uint8_t *rgba) {
-    SnapKitMetalView *view=(SnapKitMetalView *)[(__bridge NSPanel *)ptr contentView];
-    SnapKitTextEditor *editor=view.editor;
-    if (!editor || editor.hasMarkedText || ![editor.string isEqualToString:[NSString stringWithUTF8String:text]]) return false;
-    CGFloat scale=editor.window.backingScaleFactor;
-    uint32_t width=ceil(NSWidth(editor.bounds)*scale),height=ceil(NSHeight(editor.bounds)*scale);
+static bool drawTextGlyphs(SnapKitTextEditor *editor, CGFloat scale, uint32_t *w, uint32_t *h, uint8_t *rgba) {
+    // 输入框只显示选区内的一部分，字形纹理必须完整，移动后才能恢复被裁掉的文字。
+    CGFloat lineWidth=[editor.string sizeWithAttributes:@{NSFontAttributeName:editor.font}].width;
+    uint32_t width=ceil(MAX(10,ceil(lineWidth)+6)*scale);
+    uint32_t height=ceil(ceil(editor.font.pointSize*1.5)*scale);
     if (!rgba) { *w=width; *h=height; return width && height; }
     if (width!=*w || height!=*h) return false;
     CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -403,9 +438,9 @@ bool sk_draw_text(void *ptr, const char *text, uint32_t *w, uint32_t *h, uint8_t
         CGContextTranslateCTM(ctx,0,height);
         CGContextScaleCTM(ctx,scale,-scale);
         NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
-        NSLayoutManager *layout=editor.layoutManager;
+        SnapKitTextLayout *layout=(SnapKitTextLayout *)editor.layoutManager;
         NSRange range=[layout glyphRangeForTextContainer:editor.textContainer];
-        [layout drawGlyphsForGlyphRange:range atPoint:editor.textContainerOrigin];
+        [layout drawSnapshot:range atPoint:editor.textContainerOrigin];
         CGContextFlush(ctx);
         return range.length>0;
     } @catch (NSException *exception) {
@@ -414,6 +449,23 @@ bool sk_draw_text(void *ptr, const char *text, uint32_t *w, uint32_t *h, uint8_t
         [NSGraphicsContext restoreGraphicsState];
         CGContextRelease(ctx);
     }
+}
+bool sk_draw_text(void *ptr, const char *text, uint32_t *w, uint32_t *h, uint8_t *rgba) {
+    SnapKitMetalView *view=(SnapKitMetalView *)[(__bridge NSPanel *)ptr contentView];
+    SnapKitTextEditor *editor=view.editor;
+    if (!editor || editor.hasMarkedText || ![editor.string isEqualToString:[NSString stringWithUTF8String:text]]) return false;
+    return drawTextGlyphs(editor,editor.window.backingScaleFactor,w,h,rgba);
+}
+// 单击后改样式不创建可见输入框，也不转移键盘焦点。
+bool sk_style_text(void *ptr,const char *text,double size,bool bold,uint32_t rgb,uint32_t *w,uint32_t *h,uint8_t *rgba) {
+    @try {
+        SnapKitTextEditor *editor=makeTextEditor(NSMakeRect(0,0,10,ceil(size*1.5)));
+        editor.widthLimit=CGFLOAT_MAX;
+        editor.string=[NSString stringWithUTF8String:text];
+        editor.font=[NSFont systemFontOfSize:size weight:bold?NSFontWeightBold:NSFontWeightRegular];
+        editor.textColor=textInk(rgb);
+        return drawTextGlyphs(editor,[(__bridge NSPanel *)ptr backingScaleFactor],w,h,rgba);
+    } @catch (NSException *exception) { return false; }
 }
 #import "scroll.inc"
 
