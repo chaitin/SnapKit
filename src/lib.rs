@@ -116,6 +116,8 @@ struct Trace {
     start: Instant,
     enabled: bool,
     events: Arc<Mutex<Vec<Stamp>>>,
+    #[cfg(target_os = "macos")]
+    request: Option<u64>,
 }
 
 impl Trace {
@@ -124,7 +126,37 @@ impl Trace {
             start: Instant::now(),
             enabled,
             events: Arc::default(),
+            #[cfg(target_os = "macos")]
+            request: None,
         }
+    }
+    #[cfg(target_os = "macos")]
+    fn embedded(&mut self, serial: u64, native: Option<Instant>, rust: Instant) {
+        self.enable_embedded(
+            serial,
+            native,
+            rust,
+            std::env::var_os("SNAPKIT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    fn enable_embedded(
+        &mut self,
+        serial: u64,
+        native: Option<Instant>,
+        rust: Instant,
+        enabled: bool,
+    ) {
+        if !enabled {
+            return;
+        }
+        self.enabled = true;
+        self.request = Some(serial);
+        self.start = native.unwrap_or(rust);
+        if native.is_some() {
+            self.record_at("napi_received", None, self.start);
+        }
+        self.record_at("rust_received", None, rust);
     }
     fn mark(&self, stage: &str) {
         self.record(stage, None);
@@ -136,12 +168,96 @@ impl Trace {
         if !self.enabled {
             return;
         }
-        let us = self.start.elapsed().as_micros() as u64;
-        self.events.lock().unwrap().push(Stamp {
+        self.record_at(stage, screen, Instant::now());
+    }
+    fn record_at(&self, stage: &str, screen: Option<usize>, at: Instant) {
+        let us = at.saturating_duration_since(self.start).as_micros() as u64;
+        let stamp = Stamp {
             stage: stage.into(),
             screen,
             us,
+        };
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "macos")]
+        let timing = self.request.map(|request| {
+            // 多屏并行时按各自的前一个阶段计时，累计时间均以本次入口为零点。
+            let previous = events
+                .iter()
+                .rev()
+                .find(|e| e.screen == screen)
+                .or_else(|| events.last())
+                .map_or(0, |e| e.us);
+            (request, us.saturating_sub(previous))
         });
+        events.push(stamp);
+        // 宿主的 stderr 可能是慢管道，不能在持有所有屏幕共享的事件锁时写入。
+        drop(events);
+        #[cfg(target_os = "macos")]
+        if let Some((request, delta)) = timing {
+            use std::io::Write;
+            let index = screen.map_or(-1, |i| i as i64);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "[SnapKit:trace] request={request} screen={index} stage={stage} delta_us={delta} total_us={us}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_timing_is_opt_in_and_uses_one_clock_across_workers() {
+        let start = Instant::now() - std::time::Duration::from_micros(12);
+        let mut trace = Trace::new(false);
+        trace.enable_embedded(7, Some(start), start, false);
+        trace.mark("main_begin");
+        assert!(trace.events.lock().unwrap().is_empty());
+        trace.enable_embedded(
+            7,
+            Some(start),
+            start + std::time::Duration::from_micros(12),
+            true,
+        );
+        let worker = trace.clone();
+        std::thread::spawn(move || worker.screen("capture_start", 1))
+            .join()
+            .unwrap();
+        let events = trace.events.lock().unwrap();
+        assert_eq!(events[0].stage, "napi_received");
+        assert_eq!(events[0].us, 0);
+        assert_eq!(events[1].stage, "rust_received");
+        assert_eq!(events[1].us, 12);
+        assert_eq!(events[2].screen, Some(1));
+        assert!(events[2].us >= events[1].us);
+    }
+
+    #[test]
+    fn concurrent_screen_traces_keep_each_screens_order() {
+        let mut trace = Trace::new(false);
+        let start = Instant::now();
+        trace.enable_embedded(8, None, start, true);
+        std::thread::scope(|scope| {
+            for screen in 0..4 {
+                let worker = trace.clone();
+                scope.spawn(move || {
+                    worker.screen("capture_start", screen);
+                    worker.screen("capture_end", screen);
+                });
+            }
+        });
+        let events = trace.events.lock().unwrap();
+        assert_eq!(events.len(), 9);
+        for screen in 0..4 {
+            let mut records = events.iter().filter(|e| e.screen == Some(screen));
+            let first = records.next().unwrap();
+            let last = records.next().unwrap();
+            assert_eq!(first.stage, "capture_start");
+            assert_eq!(last.stage, "capture_end");
+            assert!(last.us >= first.us);
+        }
     }
 }
 

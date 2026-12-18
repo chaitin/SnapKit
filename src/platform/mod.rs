@@ -276,6 +276,8 @@ fn pair<T>(
 }
 
 fn capture_one(display: &Display, index: usize, trace: &Trace) -> Result<RgbaImage> {
+    #[cfg(target_os = "macos")]
+    trace.screen("screen_worker_begin", index);
     // HMONITOR 不跨线程传递；每个工作线程根据已冻结的标识解析自己的句柄。
     let monitors = Monitor::all().map_err(|_| Error::Unavailable)?;
     let monitor = pair(monitors, &display.key, capture_key)?;

@@ -143,7 +143,23 @@ impl SnapKit {
         ui: crate::UiOptions,
         features: crate::LocalFeatures,
     ) -> Result<PendingCapture> {
+        self.start_with_features_at(output, actions, ui, features, None)
+    }
+    /// 供同进程语言绑定传入单调时钟入口时间，不改变公开的截图选项或返回类型。
+    #[doc(hidden)]
+    pub fn start_with_features_at(
+        &self,
+        output: Output,
+        actions: &[HostAction],
+        ui: crate::UiOptions,
+        features: crate::LocalFeatures,
+        _native: Option<std::time::Instant>,
+    ) -> Result<PendingCapture> {
+        #[cfg(target_os = "macos")]
+        let received = std::time::Instant::now();
         let (mut job, pending) = self.reserve(output)?;
+        #[cfg(target_os = "macos")]
+        job.trace.embedded(job.serial, _native, received);
         job.actions = actions.to_vec();
         job.ui = ui;
         job.features = features;

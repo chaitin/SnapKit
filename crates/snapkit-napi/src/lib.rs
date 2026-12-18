@@ -50,6 +50,10 @@ impl Engine {
         locale: Option<String>,
         disabled_features: Option<Vec<String>>,
     ) -> Result<AsyncTask<CaptureTask>> {
+        #[cfg(target_os = "macos")]
+        let received = Some(std::time::Instant::now());
+        #[cfg(not(target_os = "macos"))]
+        let received = None;
         let output = match (mode.as_str(), path) {
             ("png", None) => Output::Png,
             ("clipboard", None) => Output::Clipboard,
@@ -86,7 +90,7 @@ impl Engine {
         }
         let request = self
             .0
-            .start_with_features(output, &actions, ui, local)
+            .start_with_features_at(output, &actions, ui, local, received)
             .map_err(js_error)?;
         Ok(AsyncTask::new(CaptureTask(Some(request))))
     }
