@@ -13,7 +13,7 @@ function load() {
   if (process.type === 'renderer') throw new SnapKitError('UNAVAILABLE')
   const platform = process.platform === 'darwin' ? 'darwin-universal' : process.platform + '-' + process.arch
   const addon = require(join(__dirname, 'native', 'snapkit-' + platform + '.node'))
-  if (addon.version?.() !== version || addon.apiVersion?.() !== 3 ||
+  if (addon.version?.() !== version || addon.apiVersion?.() !== 4 ||
       (snapkitBuild && addon.buildId?.() !== snapkitBuild.source) ||
       !['init','captureWithActions','cancel','pumpEvents','hasPins'].every(k => typeof addon.Engine?.prototype?.[k] === 'function')) {
     throw new SnapKitError('INCOMPATIBLE')
@@ -54,8 +54,9 @@ function createSnapKit() {
     },
     async capture(options = {}) {
       if (!options || typeof options !== 'object' || Array.isArray(options) ||
-          Object.keys(options).some(k => !['output', 'path', 'signal', 'actions','features','tooltips','locale'].includes(k))) throw new SnapKitError('INVALID_ARGUMENT')
-      const { output = 'png', path, signal, actions = {}, features = {}, tooltips = false, locale = 'zh-CN' } = options
+          Object.keys(options).some(k => !['output', 'path', 'signal', 'actions','features','tooltips','locale','magnifier'].includes(k))) throw new SnapKitError('INVALID_ARGUMENT')
+      const { output = 'png', path, signal, actions = {}, features = {}, tooltips = false, locale = 'zh-CN', magnifier = true } = options
+      if (typeof magnifier !== 'boolean') throw new SnapKitError('INVALID_ARGUMENT')
       if (!features || typeof features !== 'object' || Array.isArray(features)) throw new SnapKitError('INVALID_ARGUMENT')
       const disabledFeatures = []
       for (const [name, enabled] of Object.entries(features)) {
@@ -78,7 +79,7 @@ function createSnapKit() {
       const abort = () => engine?.cancel()
       try {
         const instance = native()
-        const request = instance.captureWithActions(output, path, [...handlers.keys()], tooltips, locale, disabledFeatures)
+        const request = instance.captureWithActions(output, path, [...handlers.keys()], tooltips, locale, disabledFeatures, magnifier)
         // 普通 Node 没有 Cocoa 主循环；Electron 的主循环始终由 Electron 自己管理。
         if (process.platform === 'darwin' && !process.versions.electron) timer = setInterval(() => {
           if (!pinTimer) engine.pumpEvents()

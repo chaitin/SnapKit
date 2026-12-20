@@ -2,11 +2,11 @@
 #import "../macos/panel.m"
 #include <assert.h>
 
-static int events[17];
+static int events[ColorKeyUp + 1];
 static NSString *lastText;
 void sk_input(uint64_t serial, size_t slot, int kind, double x, double y, const char *text) {
     assert(serial == 7 && slot == 0);
-    if (kind >= 0 && kind < 17) events[kind]++;
+    if (kind >= 0 && kind <= ColorKeyUp) events[kind]++;
     if (text) lastText = [NSString stringWithUTF8String:text];
 }
 
@@ -19,6 +19,43 @@ static NSEvent *key(NSWindow *window, unsigned short code, NSString *value, NSEv
         context:nil characters:value charactersIgnoringModifiers:value isARepeat:NO keyCode:code];
 }
 
+// 直接观察按下和松开产生的事件，不接入系统前台窗口，不依赖主队列的回调时序。
+@interface ShortcutProbe : SnapKitMetalView
+@property (strong) NSMutableArray<NSString *> *keys;
+@end
+@implementation ShortcutProbe
+- (void)emit:(int)kind at:(NSPoint)point text:(NSString *)text {
+    if (kind==ColorKeyUp) {
+        [self.keys addObject:text ? [@"up:" stringByAppendingString:text] : @"cancel"];
+        return;
+    }
+    assert(kind==Shortcut && text);
+    [self.keys addObject:text];
+}
+@end
+static void checkColorKeys(void) {
+    ShortcutProbe *probe=[[ShortcutProbe alloc] initWithFrame:NSZeroRect];
+    probe.keys=[NSMutableArray array];
+    [probe keyDown:key(nil,4,@"h",NSEventModifierFlagCommand)];
+    [probe keyDown:key(nil,15,@"r",NSEventModifierFlagControl)];
+    [probe keyDown:key(nil,4,@"H",NSEventModifierFlagShift)];
+    [probe keyDown:key(nil,15,@"r",NSEventModifierFlagOption)];
+    assert(probe.keys.count==0);
+    [probe keyDown:key(nil,4,@"h",0)];
+    [probe keyDown:key(nil,15,@"r",0)];
+    [probe keyDown:key(nil,8,@"c",0)];
+    assert(([probe.keys isEqualToArray:@[@"h",@"r",@"c"]]));
+    [probe.keys removeAllObjects];
+    for (NSString *value in @[@"h",@"r",@"H"]) {
+        [probe keyUp:[NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint
+            modifierFlags:[value isEqualToString:@"H"] ? NSEventModifierFlagShift : 0
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil
+            characters:value charactersIgnoringModifiers:value isARepeat:NO
+            keyCode:[value isEqualToString:@"r"] ? 15 : 4]];
+    }
+    assert(([probe.keys isEqualToArray:@[@"up:h",@"up:r",@"cancel"]]));
+}
+
 int main(void) { @autoreleasepool {
     // 模拟首次截图在 AppKit/GPU 准备前注册观察者。即使尚无窗口接收取消事件，
     // 切换后再返回也不应将原请求视为有效。
@@ -27,6 +64,7 @@ int main(void) { @autoreleasepool {
     assert(!sk_focus_changed(early));
     [warming changed:[NSNotification notificationWithName:NSWorkspaceActiveSpaceDidChangeNotification object:nil]];
     sk_release(sk_layer());
+    checkColorKeys();
     drain();
     assert(events[Cancel]==1 && sk_focus_changed(early));
     events[Cancel]=0;

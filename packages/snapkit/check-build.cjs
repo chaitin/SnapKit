@@ -31,7 +31,7 @@ function fingerprint() {
 
 function receipt(target, source) {
   const full = path.join(dir, file(target))
-  return {target, source, version: pkg.version, api: 3, sha256: sha(fs.readFileSync(full))}
+  return {target, source, version: pkg.version, api: 4, sha256: sha(fs.readFileSync(full))}
 }
 
 function record(target, source) {
@@ -40,7 +40,7 @@ function record(target, source) {
   const full = path.join(dir, file(target))
   const addon = require(full)
   const methods = ['captureWithActions','init','cancel','pumpEvents','hasPins']
-  if (addon.buildId?.() !== source || addon.version?.() !== pkg.version || addon.apiVersion?.() !== 3 ||
+  if (addon.buildId?.() !== source || addon.version?.() !== pkg.version || addon.apiVersion?.() !== 4 ||
       methods.some(k => typeof addon.Engine?.prototype?.[k] !== 'function')) {
     throw new Error(target + ' 原生模块版本、构建来源或接口不符')
   }

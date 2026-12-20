@@ -3,7 +3,11 @@
 
 // 内嵌窗口仅接收自己的事件，不替换 NSApp.delegate，也不钩住宿主 sendEvent:。
 extern void sk_input(uint64_t serial, size_t index, int kind, double x, double y, const char *text);
-enum { Move, Down, Up, Confirm, Escape, Cancel, Shortcut, Text, Preedit, Delete, Tick, SavePath, ScrollResume, ScrollUndo, ScrollDone, Back, ScrollEdit };
+enum { Move, Down, Up, Confirm, Escape, Cancel, Shortcut, Text, Preedit, Delete, Tick, SavePath, ScrollResume, ScrollUndo, ScrollDone, Back, ScrollEdit, ColorKeyUp };
+static const NSEventModifierFlags colorModifiers = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
+static BOOL isColorKey(NSString *key) {
+    return [key isEqualToString:@"h"] || [key isEqualToString:@"r"];
+}
 
 @interface SnapKitOverlayPanel : NSPanel
 @end
@@ -189,9 +193,21 @@ static NSString *normalizedText(NSString *value) {
         if(!e.isARepeat)[self emit:e.keyCode==53?Escape:Confirm at:NSZeroPoint text:nil];
     } else if (!e.isARepeat) {
         NSString *key=e.charactersIgnoringModifiers.lowercaseString;
+        if (isColorKey(key) && (self.editor || (e.modifierFlags & colorModifiers))) {
+            return;
+        }
         if ((e.modifierFlags & NSEventModifierFlagShift) && [key isEqualToString:@"z"]) key=@"y";
         [self emit:Shortcut at:self.window.mouseLocationOutsideOfEventStream text:key];
     }
+}
+- (void)keyUp:(NSEvent *)e {
+    NSString *key=e.charactersIgnoringModifiers.lowercaseString;
+    if (!self.editor && isColorKey(key)) {
+        // 空值只撤销等待中的取色，不能把组合键当成用户确认。
+        [self emit:ColorKeyUp at:NSZeroPoint text:(e.modifierFlags & colorModifiers) ? nil : key];
+        return;
+    }
+    [super keyUp:e];
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
     if (!self.editor && (e.modifierFlags & NSEventModifierFlagCommand) && [e.charactersIgnoringModifiers.lowercaseString isEqualToString:@"z"]) {

@@ -1,5 +1,7 @@
 pub(crate) mod art;
 pub(crate) mod fonts;
+mod loupe;
+pub(crate) use loupe::{ColorKey, ColorPicker};
 mod toolbar;
 #[cfg(any(not(target_os = "macos"), feature = "standalone"))]
 use std::{
@@ -144,7 +146,7 @@ impl Renderer {
         window: &Window,
         id: ViewportId,
         texture: TextureId,
-        overlay: Overlay<'_>,
+        overlay: &Overlay<'_>,
     ) -> Result<()> {
         let input = egui::RawInput {
             screen_rect: Some(overlay.bounds),
@@ -212,6 +214,7 @@ fn synthetic_upload() {
 }
 
 pub struct Overlay<'a> {
+    loupe: Option<loupe::Loupe<'a>>,
     pub(crate) inactive: bool,
     #[cfg(target_os = "macos")]
     pub(crate) defer_hint: bool,
@@ -220,6 +223,7 @@ pub struct Overlay<'a> {
     selection: &'a Selection,
     target: Target,
     toolbar_width: f32,
+    display_scale: f32,
     scale: f32,
 }
 
@@ -253,6 +257,7 @@ impl<'a> Overlay<'a> {
             .min(bounds.height() / 120.);
         Self {
             inactive: false,
+            loupe: None,
             #[cfg(target_os = "macos")]
             defer_hint: false,
             bounds,
@@ -260,6 +265,7 @@ impl<'a> Overlay<'a> {
             selection,
             target,
             toolbar_width,
+            display_scale: factor as f32,
             scale,
         }
     }
@@ -299,6 +305,13 @@ impl<'a> Overlay<'a> {
     }
 
     pub(crate) fn paint(&self, p: &egui::Painter, texture: TextureId) {
+        self.paint_canvas(p, texture);
+        if let Some(loupe) = &self.loupe {
+            loupe.paint(p);
+        }
+    }
+
+    fn paint_canvas(&self, p: &egui::Painter, texture: TextureId) {
         let chinese = fonts::chinese(p.ctx(), self.selection.ui);
         let view = self.view;
         if self.selection.long_image {

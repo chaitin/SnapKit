@@ -39,7 +39,7 @@ use crate::{
     editor::{Action, Mark, Point, Region, Selection, View},
     output::Confirmed,
     platform::{self, Display},
-    render::{self, Overlay, Renderer},
+    render::{self, ColorKey, ColorPicker, Overlay, Renderer},
 };
 use egui::{Pos2, Rect, TextureId, vec2};
 use egui_wgpu::{RenderState, RendererOptions, ScreenDescriptor, WgpuConfiguration, wgpu};
@@ -53,6 +53,7 @@ use std::{
 };
 
 type Ptr = *mut c_void;
+const COLOR_KEY_UP: i32 = 17; // macos/panel.m 中的 ColorKeyUp，不属于长图面板动作。
 unsafe extern "C" {
     fn sk_main() -> bool;
     fn sk_running() -> bool;
@@ -480,6 +481,7 @@ struct Screen {
     frame: Option<RgbaImage>,
     texture: TextureId,
     selection: Selection,
+    picker: ColorPicker,
     button: Option<Action>,
     candidates: Vec<Region>,
 }
@@ -493,6 +495,7 @@ struct Ui {
     mode: Option<Mode>,
     displays: Vec<Display>,
     screens: Vec<Screen>,
+    loupe_pointer: Option<(usize, Point)>,
     deadline: Instant,
     clipboard: Option<arboard::Clipboard>,
 }
@@ -575,6 +578,7 @@ impl Ui {
             mode: None,
             displays: vec![],
             screens: vec![],
+            loupe_pointer: None,
             deadline: Instant::now(),
             clipboard: None,
         }
@@ -666,6 +670,10 @@ impl Ui {
         if frames.is_empty() || frames.len() != self.displays.len() {
             return Err(Error::Capture);
         }
+        if job.magnifier {
+            self.loupe_pointer =
+                platform::cursor().and_then(|cursor| pointer_on_screen(&self.displays, cursor));
+        }
         for (i, frame) in frames.into_iter().enumerate() {
             trace.screen("panel_begin", i);
             let display = &self.displays[i];
@@ -707,6 +715,7 @@ impl Ui {
                 frame: Some(frame),
                 texture,
                 selection,
+                picker: ColorPicker::default(),
                 button: None,
                 candidates: vec![],
             });
@@ -730,6 +739,15 @@ impl Ui {
             post(move || {
                 dispatch(serial, |ui| {
                     let cursor = platform::cursor();
+                    let old_pointer = ui.loupe_pointer;
+                    if ui.job.as_ref().is_some_and(|job| job.magnifier)
+                        && ui
+                            .screens
+                            .iter()
+                            .all(|s| s.selection.region.is_none() && !s.selection.dragging())
+                    {
+                        ui.loupe_pointer = cursor.and_then(|p| pointer_on_screen(&ui.displays, p));
+                    }
                     for (i, regions) in windows.into_iter().enumerate() {
                         let s = &mut ui.screens[i];
                         s.candidates = regions;
@@ -740,9 +758,15 @@ impl Ui {
                             let p = ui.displays[i].local(p);
                             s.selection.hover =
                                 s.candidates.iter().copied().find(|r| r.contains(p));
-                            if s.selection.hover.is_some() {
-                                ui.draw(i)?;
-                            }
+                        }
+                        if s.selection.hover.is_some()
+                            || (old_pointer != ui.loupe_pointer
+                                && [old_pointer, ui.loupe_pointer]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|(slot, _)| slot == i))
+                        {
+                            ui.draw(i)?;
                         }
                     }
                     Ok(())
@@ -754,18 +778,29 @@ impl Ui {
     fn draw(&self, i: usize) -> Result<()> {
         self.draw_frame(i, None)
     }
+    fn preview(&self, i: usize) -> Result<Overlay<'_>> {
+        let s = &self.screens[i];
+        let d = &self.displays[i];
+        let mut overlay = Overlay::from_size(
+            d.size,
+            d.scale,
+            s.view(d),
+            &s.selection,
+            self.job.as_ref().ok_or(Error::Cancelled)?.target,
+        );
+        if let Some((slot, point)) = self.loupe_pointer
+            && i == slot
+            && let Some(frame) = &s.frame
+        {
+            overlay = overlay.with_loupe(frame, point);
+        }
+        Ok(overlay)
+    }
     fn draw_frame(&self, i: usize, first: Option<&crate::Trace>) -> Result<()> {
         let s = &self.screens[i];
         let d = &self.displays[i];
         let (w, h) = d.size;
-        let v = s.view(d);
-        let mut overlay = Overlay::from_size(
-            d.size,
-            d.scale,
-            v,
-            &s.selection,
-            self.job.as_ref().ok_or(Error::Cancelled)?.target,
-        );
+        let mut overlay = self.preview(i)?;
         overlay.defer_hint = self.loading_hints && s.selection.ui.locale == crate::Locale::ZhCn;
         let frame = s
             .surface
@@ -839,6 +874,7 @@ impl Ui {
             renderer.free_texture(id);
         }
         frame.present();
+        s.picker.presented(&overlay);
         if let Some(trace) = first {
             trace.screen("first_frame_submitted", i);
             // write_texture 和首帧同批提交。仅诊断时在工作线程等这一次 GPU 栅栏。
@@ -863,8 +899,9 @@ impl Ui {
         }
         Ok(())
     }
-    fn finish(&mut self, result: Result<Confirmed>) {
+    fn close_session(&mut self) -> Option<Job> {
         let job = self.job.take();
+        self.loupe_pointer = None;
         self.focus = None;
         if let Some(j) = &job {
             j.trace.mark("finish");
@@ -874,7 +911,10 @@ impl Ui {
             self.gpu.renderer.write().free_texture(&s.texture);
         }
         self.displays.clear();
-        if let Some(job) = job {
+        job
+    }
+    fn finish(&mut self, result: Result<Confirmed>) {
+        if let Some(job) = self.close_session() {
             job.complete(result, &mut self.clipboard);
         }
     }
@@ -939,20 +979,63 @@ impl Ui {
             return Err(Error::Cancelled);
         }
         if self.mode.is_some() {
-            if kind >= 11 {
+            if (11..COLOR_KEY_UP).contains(&kind) {
                 self.deadline = Instant::now() + Duration::from_secs(300);
                 return self.auxiliary(i, kind, text);
             }
             return Ok(());
         }
-        let Some(s) = self.screens.get_mut(i) else {
+        if i >= self.screens.len() {
             return Ok(());
-        };
+        }
         self.deadline = Instant::now() + Duration::from_secs(300);
+        let job = self.job.as_ref().ok_or(Error::Cancelled)?;
+        let target = job.target;
         let display = &self.displays[i];
         let p = window_to_pixels(window_point, display.size.1, display.scale);
+        let mut lens_changed = false;
+        if job.magnifier {
+            // 键盘焦点可能还在另一屏。只接受同一屏、同一按键的完整按下和松开。
+            if matches!(kind, 6 | COLOR_KEY_UP)
+                && let Some(key) = ColorKey::parse(text)
+            {
+                if let Some((slot, _)) = self.loupe_pointer {
+                    let blocked = self.screens.iter().any(|s| {
+                        !s.selection.framing() || s.selection.dragging() || s.button.is_some()
+                    }) || (self.displays.len() > 1
+                        && !platform::cursor()
+                            .is_some_and(|cursor| self.displays[slot].contains(cursor)));
+                    if let Some(color) = self.screens[slot].picker.key(key, kind == 6, blocked) {
+                        self.validate()?;
+                        if let Some(job) = self.close_session() {
+                            job.complete_color(|| {
+                                crate::output::copy_color(color, &mut self.clipboard)
+                            });
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if matches!(kind, 1 | 3 | 4 | 6 | 9 | COLOR_KEY_UP) {
+                for screen in &self.screens {
+                    screen.picker.cancel_key();
+                }
+            }
+            if matches!(kind, 0..=2) {
+                let previous = self.loupe_pointer;
+                let tracking = kind == 1 || self.screens.iter().all(|s| s.selection.framing());
+                self.loupe_pointer = tracking.then_some((i, p));
+                lens_changed = previous != self.loupe_pointer;
+                if let Some((old, _)) = previous
+                    && old != i
+                {
+                    self.screens[old].selection.hover = None;
+                    self.draw(old)?;
+                }
+            }
+        }
+        let s = &mut self.screens[i];
         let view = s.view(display);
-        let target = self.job.as_ref().ok_or(Error::Cancelled)?.target;
         let overlay = Overlay::from_size(display.size, display.scale, view, &s.selection, target);
         let hit = if kind == 0 {
             overlay.hover(p)
@@ -1004,7 +1087,7 @@ impl Ui {
             }
             0 => {
                 let hover = s.candidates.iter().copied().find(|r| r.contains(p));
-                if sel.hover == hover {
+                if sel.hover == hover && !lens_changed {
                     return Ok(());
                 }
                 sel.hover = hover;
@@ -1092,6 +1175,9 @@ impl Ui {
             let hover = Overlay::from_size(display.size, display.scale, view, sel, target).hover(p);
             s.panel.cursor(sel.cursor(view, p, display.scale, hover));
         }
+        if self.loupe_pointer.is_some() && !sel.framing() {
+            self.loupe_pointer = None;
+        }
         s.panel.sync_editor(sel, view, &self.context);
         if reset_others {
             for other in 0..self.screens.len() {
@@ -1158,9 +1244,44 @@ extern "C" fn sk_input(serial: u64, slot: usize, kind: i32, x: f64, y: f64, text
     });
 }
 
+fn pointer_on_screen(displays: &[Display], cursor: Point) -> Option<(usize, Point)> {
+    displays
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.contains(cursor))
+        .map(|(i, d)| (i, d.local(cursor)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn magnifier_uses_one_screen_and_its_own_scale() {
+        let displays = [
+            Display {
+                origin: (0, 0),
+                size: (2560, 1600),
+                scale: 2.,
+                key: 1,
+            },
+            Display {
+                origin: (-1920, 0),
+                size: (1920, 1080),
+                scale: 1.,
+                key: 2,
+            },
+        ];
+        assert_eq!(
+            pointer_on_screen(&displays, (-1., 125.)),
+            Some((1, (1919., 125.)))
+        );
+        assert_eq!(
+            pointer_on_screen(&displays, (0., 125.)),
+            Some((0, (0., 250.)))
+        );
+        assert_eq!(pointer_on_screen(&displays, (1280., 125.)), None);
+    }
 
     #[test]
     fn timed_out_generation_cannot_complete_the_next_warmup() {

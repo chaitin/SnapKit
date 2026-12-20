@@ -7,6 +7,8 @@ type CommonOptions = {
   actions?: CaptureActions
   features?: CaptureFeatures
   tooltips?: boolean
+  /** 默认开启，传 false 仅关闭本次放大镜与取色。框选前，H / R 分别复制 HEX / RGB 文字并结束本次请求。 */
+  magnifier?: boolean
   locale?: 'zh-CN' | 'en-US'
 }
 export type CaptureOptions = CommonOptions & (

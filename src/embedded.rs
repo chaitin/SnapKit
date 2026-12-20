@@ -56,9 +56,19 @@ pub enum Capture {
 }
 
 /// 同一进程同时只能编辑一张截图。不同实例不能取消对方的请求。
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SnapKit {
     active: Arc<Mutex<Weak<Ticket>>>,
+    magnifier: bool,
+}
+
+impl Default for SnapKit {
+    fn default() -> Self {
+        Self {
+            active: Default::default(),
+            magnifier: true,
+        }
+    }
 }
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -82,6 +92,15 @@ impl SnapKit {
     /// 创建库句柄，不抓屏、不启动进程、不初始化托盘。
     pub fn new() -> Self {
         Self::default()
+    }
+    /// 像素放大镜默认开启。此设置只影响返回的句柄，两个句柄共享取消权。
+    /// 开启后，在开始拖选前按 H 或 R 会将当前像素的 HEX 或 RGB 文本复制到剪贴板。
+    #[must_use]
+    pub fn with_magnifier(&self, enabled: bool) -> Self {
+        Self {
+            active: self.active.clone(),
+            magnifier: enabled,
+        }
     }
     /// 可选的预热；只初始化本进程的 UI 和渲染设备。
     pub fn init(&self) -> Result<()> {
@@ -183,6 +202,7 @@ impl SnapKit {
             serial: NEXT.fetch_add(1, Ordering::Relaxed),
             target,
             output,
+            magnifier: self.magnifier,
             actions: Vec::new(),
             ui: Default::default(),
             features: Default::default(),
@@ -235,6 +255,7 @@ impl Drop for PendingCapture {
 }
 
 pub(crate) struct Job {
+    pub magnifier: bool,
     pub ui: crate::UiOptions,
     pub actions: Vec<HostAction>,
     pub features: crate::LocalFeatures,
@@ -285,8 +306,22 @@ impl Job {
         drop(self);
         let _ = tx.send(result);
     }
+    fn claim(&self) -> bool {
+        !self.ticket.submitted.swap(true, Ordering::AcqRel) && self.active()
+    }
+    // 显式取色与确认图片共用提交保护；取消、锁屏或切换会话后不能写剪贴板。
+    pub(crate) fn complete_color(self, copy: impl FnOnce() -> Result<()>) {
+        let result = if !self.claim() {
+            Err(Error::Cancelled)
+        } else if !self.magnifier || self.chosen.is_some() {
+            Err(Error::Argument)
+        } else {
+            copy().map(|()| Capture::Handled)
+        };
+        self.reply(result);
+    }
     pub fn complete(self, result: Result<Confirmed>, clipboard: &mut Option<arboard::Clipboard>) {
-        if self.ticket.submitted.swap(true, Ordering::AcqRel) || !self.active() {
+        if !self.claim() {
             self.reply(Err(Error::Cancelled));
             return;
         }
@@ -378,6 +413,23 @@ mod tests {
         let b = SnapKit::new();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("图.png");
+        let disabled = a.with_magnifier(false);
+        let picker = disabled.with_magnifier(true);
+        let (job, pending) = a.reserve(Output::File(path.clone())).unwrap();
+        assert!(job.magnifier && !disabled.magnifier && picker.magnifier);
+        job.complete_color(|| Ok(()));
+        assert!(matches!(pending.wait(), Ok(Capture::Handled)));
+        assert!(!path.exists());
+        let (job, pending) = picker.reserve(Output::Png).unwrap();
+        assert!(a.cancel());
+        job.complete_color(|| panic!("取消后不能写剪贴板"));
+        assert!(matches!(pending.wait(), Err(Error::Cancelled)));
+        let (job, pending) = disabled.reserve(Output::Png).unwrap();
+        job.complete_color(|| panic!("显式关闭放大镜时不能取色"));
+        assert!(matches!(pending.wait(), Err(Error::Argument)));
+        let (job, pending) = picker.reserve(Output::Clipboard).unwrap();
+        job.complete_color(|| Err(Error::Output));
+        assert!(matches!(pending.wait(), Err(Error::Output)));
         let (job, pending) = a.reserve(Output::File(path.clone())).unwrap();
         assert!(matches!(b.reserve(Output::Png), Err(Error::Busy)));
         let mut sel = crate::editor::Selection::default();

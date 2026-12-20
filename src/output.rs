@@ -57,16 +57,24 @@ pub fn save(
     Ok(())
 }
 
-pub fn copy(result: Confirmed, clipboard: &mut Option<Clipboard>, trace: &Trace) -> Result<()> {
-    let image = result.region.crop(result.frame);
-    trace.mark("crop_done");
+fn shared_clipboard(clipboard: &mut Option<Clipboard>) -> Result<&mut Clipboard> {
     // X11 等环境由原进程持续持有已确认的选区，不能随 CLI 退出而释放。
     if clipboard.is_none() {
         *clipboard = Some(Clipboard::new().map_err(|_| Error::Output)?);
     }
-    clipboard
-        .as_mut()
-        .ok_or(Error::Output)?
+    clipboard.as_mut().ok_or(Error::Output)
+}
+
+pub fn copy_color(value: String, clipboard: &mut Option<Clipboard>) -> Result<()> {
+    shared_clipboard(clipboard)?
+        .set_text(value)
+        .map_err(|_| Error::Output)
+}
+
+pub fn copy(result: Confirmed, clipboard: &mut Option<Clipboard>, trace: &Trace) -> Result<()> {
+    let image = result.region.crop(result.frame);
+    trace.mark("crop_done");
+    shared_clipboard(clipboard)?
         .set_image(ImageData {
             width: image.width() as usize,
             height: image.height() as usize,

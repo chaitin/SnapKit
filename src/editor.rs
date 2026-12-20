@@ -358,6 +358,16 @@ impl Selection {
     pub fn editing_text(&self) -> bool {
         self.draft.as_ref().is_some_and(|m| m.tool == Tool::Text)
     }
+    // 只在框选前和新建选区的过程中放大。Portal 的初始全选仍可重新框选。
+    pub fn framing(&self) -> bool {
+        !self.long_image
+            && (matches!(self.gesture, Some(Gesture::New(..)))
+                || (!self.dragging()
+                    && (self.region.is_none()
+                        || (self.portal_full
+                            && self.tool == Tool::Select
+                            && self.marks.is_empty()))))
+    }
     // 仅根据本次接入能力决定布局。编辑、撤销等临时状态不让按钮跳位。
     pub fn visible(&self, action: Action) -> bool {
         match action {

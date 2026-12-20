@@ -7,7 +7,7 @@ const vm = require('node:vm')
 // 只模拟原生完成消息，不启动桌面会话或访问真实剪贴板。
 function client(captureWithActions, runtime = {}) {
   const module = {}
-  const addon = { version: () => require('./package.json').version, apiVersion: () => runtime.apiVersion ?? 3, Engine: class {
+  const addon = { version: () => require('./package.json').version, apiVersion: () => runtime.apiVersion ?? 4, Engine: class {
     init() { return runtime.init?.() }
     cancel() { return false }
     captureWithActions(...args) { return captureWithActions(...args) }
@@ -23,7 +23,7 @@ function client(captureWithActions, runtime = {}) {
 }
 
 test('相同版本号的旧接口不能静默接入', async () => {
-  const kit = client(assert.fail, {apiVersion: 2})
+  const kit = client(assert.fail, {apiVersion: 3})
   await assert.rejects(kit.init(), {code:'INCOMPATIBLE'})
   await assert.rejects(kit.capture(), {code:'INCOMPATIBLE'})
 })
@@ -125,4 +125,21 @@ test('工具提示默认关闭且语言设置仅对当前请求生效',async () 
   assert.deepEqual(seen,[[false,'zh-CN'],[true,'en-US'],[true,'zh-CN'],[false,'zh-CN']])
   await assert.rejects(kit.capture({tooltips:'true'}),{code:'INVALID_ARGUMENT'})
   await assert.rejects(kit.capture({locale:'unknown'}),{code:'INVALID_ARGUMENT'})
+})
+
+test('放大镜默认开启，按次关闭不影响后续请求，取色后不再输出图片或触发动作', async () => {
+  const seen = []
+  const kit = client(async (mode, path, actions, tooltips, locale, disabled, magnifier) => {
+    seen.push([magnifier, tooltips])
+    return magnifier ? {action: 'handled'} : {data: Buffer.from('png')}
+  })
+  assert.equal(await kit.capture(), null)
+  assert.equal(await kit.capture({magnifier: true, actions: {share: assert.fail}}), null)
+  assert.equal(await kit.capture({output: 'clipboard', tooltips: true, locale: 'zh-CN'}), null)
+  assert(Buffer.isBuffer(await kit.capture({magnifier: false, tooltips: true})))
+  assert.equal(await kit.capture(), null)
+  for (const magnifier of [null, 1, 'true', {}]) {
+    await assert.rejects(kit.capture({magnifier}), {code: 'INVALID_ARGUMENT'})
+  }
+  assert.deepEqual(seen, [[true,false],[true,false],[true,true],[false,true],[true,false]])
 })

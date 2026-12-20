@@ -41,6 +41,7 @@ impl Engine {
         }
     }
     #[napi]
+    #[allow(clippy::too_many_arguments)] // 与 JS 封装的原生位置参数一一对应。
     pub fn capture_with_actions(
         &self,
         mode: String,
@@ -49,6 +50,7 @@ impl Engine {
         tooltips: Option<bool>,
         locale: Option<String>,
         disabled_features: Option<Vec<String>>,
+        magnifier: Option<bool>,
     ) -> Result<AsyncTask<CaptureTask>> {
         #[cfg(target_os = "macos")]
         let received = Some(std::time::Instant::now());
@@ -90,6 +92,7 @@ impl Engine {
         }
         let request = self
             .0
+            .with_magnifier(magnifier.unwrap_or(true))
             .start_with_features_at(output, &actions, ui, local, received)
             .map_err(js_error)?;
         Ok(AsyncTask::new(CaptureTask(Some(request))))
@@ -123,7 +126,7 @@ impl Task for InitTask {
 // 与 JS 包装层同步变更；不依赖同一发布版本中可能重复的 semver。
 #[napi]
 pub fn api_version() -> u32 {
-    3
+    4
 }
 
 #[napi(object)]

@@ -431,6 +431,77 @@ fn slider_preview() {
 }
 
 #[test]
+#[ignore = "需要本地 GPU；只绘制合成色块，不读屏"]
+fn magnifier_pixels() {
+    let config = WgpuConfiguration::default();
+    let instance = pollster::block_on(config.wgpu_setup.new_instance());
+    let gpu = pollster::block_on(egui_wgpu::RenderState::create(
+        &config,
+        &instance,
+        None,
+        RendererOptions::default(),
+    ))
+    .unwrap();
+    let size = (1280, 720);
+    let frame = RgbaImage::from_fn(size.0, size.1, |x, y| {
+        if (80..400).contains(&x) && (170..260).contains(&y) {
+            image::Rgba([0, 190, 124, 255])
+        } else {
+            image::Rgba([235, 240, 244, 255])
+        }
+    });
+    let view = View::new(size, size, false);
+    let ctx = fonts::context();
+    let mut sel = Selection::default();
+    let texture = Renderer::upload_to(&gpu, &frame).unwrap();
+    let picker = ColorPicker::default();
+    let rendered = |s: &Selection, x| {
+        let overlay =
+            Overlay::from_size(size, 2., view, s, Target::Png).with_loupe(&frame, (x, 170.));
+        let image = render_image(&ctx, &gpu, size, |p| overlay.paint(p, texture)).unwrap();
+        picker.presented(&overlay);
+        image
+    };
+    let preview = rendered(&sel, 399.);
+    // 光标在绿色区域的右上角，中心与右邻像素必须与未加遮罩的原图完全一致。
+    let (x, y) = (399 + 36 + 168, 170 + 36 + 104);
+    assert_eq!(preview.get_pixel(x, y), frame.get_pixel(399, 170));
+    // 避开十字线本身，在相邻像素格内部取样。
+    assert_eq!(preview.get_pixel(x + 16, y + 5), frame.get_pixel(400, 170));
+    assert_eq!(preview.get_pixel(x + 5, y - 16), frame.get_pixel(399, 169));
+    assert_ne!(preview.get_pixel(399, 170), frame.get_pixel(399, 170));
+    preview.save("target/magnifier-preview.png").unwrap();
+    // 在绿、灰边界按下 H，松开前提交另一帧，仍应复制按下时的绿色。
+    assert!(picker.key(ColorKey::Hex, true, false).is_none());
+    let next = rendered(&sel, 400.);
+    assert_eq!(next.get_pixel(x + 1, y), frame.get_pixel(400, 170));
+    assert_eq!(
+        picker.key(ColorKey::Hex, false, false).as_deref(),
+        Some("#00BE7C")
+    );
+    assert!(picker.key(ColorKey::Rgb, true, false).is_none());
+    assert_eq!(
+        picker.key(ColorKey::Rgb, false, false).as_deref(),
+        Some("rgb(235, 240, 244)")
+    );
+    sel.begin(view, (780., 440.));
+    sel.drag(view, (399., 170.));
+    assert_eq!(
+        rendered(&sel, 399.).get_pixel(x, y),
+        frame.get_pixel(399, 170)
+    );
+    assert!(picker.key(ColorKey::Hex, true, false).is_none());
+    assert!(picker.key(ColorKey::Hex, false, false).is_none());
+    sel.release();
+    let region = sel.confirmed().unwrap();
+    let plain = Overlay::from_size(size, 2., view, &sel, Target::Png);
+    let no_lens = render_image(&ctx, &gpu, size, |p| plain.paint(p, texture)).unwrap();
+    assert_eq!(rendered(&sel, 399.), no_lens);
+    let result = compose(&ctx, &gpu, texture, size, &sel, region).unwrap();
+    assert_eq!(result, region.crop(frame));
+}
+
+#[test]
 #[ignore = "需要本地 GPU；使用合成图，不读屏"]
 fn export_pixels() {
     let config = WgpuConfiguration::default();

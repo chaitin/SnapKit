@@ -20,11 +20,24 @@ use crate::{
     editor::{Action, Point, Region, Selection, View},
     output::Confirmed,
     platform::{self, Display},
-    render::{Overlay, Renderer},
+    render::{ColorPicker, Overlay, Renderer},
 };
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+// Esc / Enter 要等到松键才关闭窗口。期间即使取色键先松开，也不能抢先提交。
+#[cfg(any(not(target_os = "macos"), test))]
+fn pick_on_key(
+    picker: &ColorPicker,
+    key: crate::render::ColorKey,
+    state: ElementState,
+    modifiers: ModifiersState,
+    mut pending: impl Iterator<Item = Option<NamedKey>>,
+) -> Option<String> {
+    let blocked = !modifiers.is_empty() || pending.any(|key| key.is_some());
+    picker.key(key, state.is_pressed(), blocked)
+}
 
 enum Message {
     #[cfg(not(target_os = "macos"))]
@@ -46,6 +59,14 @@ enum Owner {
 }
 
 impl Owner {
+    fn magnifier(&self) -> bool {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            Self::Embedded(job) => job.magnifier,
+            #[cfg(feature = "standalone")]
+            Self::Client(_) => false,
+        }
+    }
     fn info(&self) -> (u64, Target, Trace) {
         match self {
             #[cfg(not(target_os = "macos"))]
@@ -77,6 +98,7 @@ struct Screen {
     id: ViewportId,
     frame: Option<(RgbaImage, TextureId)>,
     pointer: Option<Point>,
+    picker: ColorPicker,
     selection: Selection,
     button_down: Option<Action>,
     candidates: Vec<Region>,
@@ -148,6 +170,7 @@ impl Screen {
             id,
             frame: None,
             pointer: None,
+            picker: ColorPicker::default(),
             selection: Selection::default(),
             button_down: None,
             candidates: vec![],
@@ -197,10 +220,13 @@ impl Screen {
         self.window.request_redraw();
     }
 
-    fn leave(&mut self) {
+    fn leave(&mut self, magnifier: bool) {
+        self.picker.clear();
         let was_inside = self.pointer.take().is_some();
         let hovered = self.selection.hover.take().is_some();
-        if self.selection.toolbar_hover.take().is_some() || hovered || (cfg!(windows) && was_inside)
+        if self.selection.toolbar_hover.take().is_some()
+            || hovered
+            || ((cfg!(windows) || magnifier) && was_inside)
         {
             self.window.request_redraw();
         }
@@ -230,19 +256,28 @@ impl Screen {
         ))
     }
 
-    fn draw(&self, renderer: &mut Renderer, target: Target) -> Result<()> {
+    fn preview(&self, target: Target, magnifier: bool) -> Result<Overlay<'_>> {
         let view = self.view().ok_or(Error::Capture)?;
         let mut overlay = Overlay::new(&self.window, view, &self.selection, target);
         overlay.inactive = cfg!(windows)
             && self.pointer.is_none()
             && self.selection.region.is_none()
             && !self.selection.dragging();
+        if magnifier && let (Some(p), Some((frame, _))) = (self.pointer, &self.frame) {
+            overlay = overlay.with_loupe(frame, p);
+        }
+        Ok(overlay)
+    }
+    fn draw(&self, renderer: &mut Renderer, target: Target, magnifier: bool) -> Result<()> {
+        let overlay = self.preview(target, magnifier)?;
         renderer.draw(
             &self.window,
             self.id,
             self.frame.as_ref().ok_or(Error::Capture)?.1,
-            overlay,
-        )
+            &overlay,
+        )?;
+        self.picker.presented(&overlay);
+        Ok(())
     }
 }
 
@@ -411,6 +446,15 @@ impl Session {
             }
             frames
         };
+        // 副屏延后上传。只取一次初始位置，避免指针跨屏时两块屏幕各留下一个放大镜。
+        #[cfg(not(windows))]
+        if self.magnifying()
+            && !self.displays.is_empty()
+            && let Some(cursor) = platform::cursor()
+            && let Some(i) = self.displays.iter().position(|d| d.contains(cursor))
+        {
+            self.screens[i].pointer = Some(self.displays[i].local(cursor));
+        }
         if !self.displays.is_empty()
             && let Some(overlay_ids) = self
                 .screens
@@ -454,6 +498,7 @@ impl Session {
     }
 
     fn present(&mut self, i: usize, frame: RgbaImage) -> Result<()> {
+        let magnifier = self.magnifying();
         let screen = &mut self.screens[i];
         let renderer = self.renderer.as_mut().ok_or(Error::Unavailable)?;
         if screen.portal {
@@ -469,7 +514,7 @@ impl Session {
         if let (Some(view), Some(p)) = (screen.view(), screen.pointer) {
             screen.hover(view, p);
         }
-        screen.draw(renderer, self.target)?;
+        screen.draw(renderer, self.target, magnifier)?;
         self.trace.screen("first_submit", i);
         screen.window.set_visible(true);
         if i == 0 {
@@ -478,12 +523,21 @@ impl Session {
         Ok(())
     }
 
+    fn magnifying(&self) -> bool {
+        self.owner.as_ref().is_some_and(Owner::magnifier)
+            && self.screens.iter().all(|screen| screen.selection.framing())
+    }
+
     fn finish(&mut self, el: &ActiveEventLoop, result: Result<Confirmed>) {
+        if let Some(job) = self.close_session(el) {
+            job.complete(result, &mut self.clipboard);
+        }
+    }
+
+    fn close_session(&mut self, el: &ActiveEventLoop) -> Option<Owner> {
         #[cfg(target_os = "linux")]
         self.portal_cancel.take(); // 关闭本次请求的通道，唤醒仍在等待系统回包的线程。
-        let Some(job) = self.owner.take() else {
-            return;
-        };
+        let job = self.owner.take()?;
         for screen in &self.screens {
             screen.window.set_visible(false);
         }
@@ -498,7 +552,7 @@ impl Session {
             renderer.reset();
         }
         el.set_control_flow(ControlFlow::Wait);
-        job.complete(result, &mut self.clipboard);
+        Some(job)
     }
 
     fn confirm(&mut self, el: &ActiveEventLoop, index: usize) -> Result<()> {
@@ -535,7 +589,86 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn picker_screen(&self) -> Option<&Screen> {
+        // 键盘焦点与光标可能不在同一屏。Portal 只有一个视图，不查询 X11 指针。
+        let i = if self.screens.len() == 1 {
+            0
+        } else {
+            let cursor = platform::cursor()?;
+            self.displays.iter().position(|d| d.contains(cursor))?
+        };
+        self.screens
+            .get(i)
+            .filter(|s| s.pointer.is_some() && s.view().is_some())
+    }
+
     fn handle(&mut self, el: &ActiveEventLoop, i: usize, event: WindowEvent) -> Result<()> {
+        let magnifier = self.ready && self.magnifying();
+        #[cfg(not(target_os = "macos"))]
+        if magnifier {
+            // 键盘可能在另一块屏幕。按键被打断时，所有屏幕都要丢弃待交付色值。
+            let interrupted = match &event {
+                WindowEvent::KeyboardInput { event, .. } => {
+                    event.state.is_pressed() && !event.repeat
+                }
+                WindowEvent::ModifiersChanged(m) => !m.state().is_empty(),
+                WindowEvent::Focused(false)
+                | WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } => true,
+                _ => false,
+            };
+            if interrupted {
+                for s in &self.screens {
+                    s.picker.cancel_key();
+                }
+            }
+            if let WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } = &event
+                && !event.repeat
+                && let Key::Character(text) = &event.logical_key
+                && let Some(key) = crate::render::ColorKey::parse(text)
+            {
+                if !self
+                    .screens
+                    .iter()
+                    .any(|s| s.selection.dragging() || s.button_down.is_some())
+                    && let Some(screen) = self.picker_screen()
+                    && let Some(color) = pick_on_key(
+                        &screen.picker,
+                        key,
+                        event.state,
+                        self.screens[i].modifiers,
+                        self.screens.iter().map(|s| s.pending_key),
+                    )
+                {
+                    self.check_owner()?;
+                    self.check_layout(el)?;
+                    if let Some(Owner::Embedded(job)) = self.close_session(el) {
+                        job.complete_color(|| {
+                            crate::output::copy_color(color, &mut self.clipboard)
+                        });
+                    }
+                }
+                return Ok(());
+            }
+        }
+        #[cfg(not(windows))]
+        if self.ready
+            && self.owner.as_ref().is_some_and(Owner::magnifier)
+            && matches!(event, WindowEvent::CursorMoved { .. })
+        {
+            for (j, other) in self.screens.iter_mut().enumerate() {
+                if j != i && other.pointer.is_some() {
+                    other.leave(true);
+                }
+            }
+        }
         #[cfg(windows)]
         if self.ready
             && matches!(
@@ -553,7 +686,7 @@ impl Session {
                 && self.screens.iter().all(|s| s.selection.region.is_none());
             for (j, other) in self.screens.iter_mut().enumerate() {
                 if i != j {
-                    other.leave();
+                    other.leave(magnifier);
                 }
             }
             let screen = &mut self.screens[i];
@@ -678,6 +811,7 @@ impl Session {
                 }
             }
             WindowEvent::Resized(size) => {
+                screen.picker.clear();
                 // 创建期间排队的旧尺寸不能覆盖已经对齐的渲染表面。
                 #[cfg(windows)]
                 if size != screen.window.inner_size() {
@@ -713,15 +847,23 @@ impl Session {
             {
                 return Err(Error::Capture);
             }
+            WindowEvent::ScaleFactorChanged { .. } if screen.portal => {
+                screen.picker.clear();
+                screen.window.request_redraw();
+            }
             WindowEvent::RedrawRequested if self.ready && screen.view().is_some() => {
                 screen.draw(
                     self.renderer.as_mut().ok_or(Error::Unavailable)?,
                     self.target,
+                    magnifier,
                 )?;
             }
             WindowEvent::CursorMoved { position, .. } if self.ready => {
                 self.deadline = Some(Instant::now() + IDLE_TIMEOUT);
                 let point = (position.x, position.y);
+                if magnifier && screen.pointer != Some(point) {
+                    screen.window.request_redraw();
+                }
                 screen.pointer = Some(point);
                 if let Some(view) = screen.view() {
                     if screen.button_down == Some(Action::SizeSlider) {
@@ -731,9 +873,16 @@ impl Session {
                         screen.window.request_redraw();
                     } else {
                         screen.hover(view, point);
-                        let hit =
-                            Overlay::new(&screen.window, view, &screen.selection, self.target)
-                                .hover(point);
+                        let overlay =
+                            Overlay::new(&screen.window, view, &screen.selection, self.target);
+                        let hit = overlay.hover(point);
+                        // Portal 的留白、工具栏都不能沿用上一次取色，即使重绘还在排队。
+                        if magnifier
+                            && screen.portal
+                            && (hit.is_some() || !overlay.over_image(point))
+                        {
+                            screen.picker.clear();
+                        }
                         if screen.selection.toolbar_hover != hit {
                             screen.selection.toolbar_hover = hit;
                             screen.window.request_redraw();
@@ -747,7 +896,7 @@ impl Session {
                     ));
                 }
             }
-            WindowEvent::CursorLeft { .. } => screen.leave(),
+            WindowEvent::CursorLeft { .. } => screen.leave(magnifier),
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -1075,4 +1224,52 @@ fn run(initialized: Option<std::sync::mpsc::Sender<EventLoopProxy<Message>>>) ->
         .run_app(&mut session)
         .map_err(|_| Error::Unavailable)?;
     session.startup_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::ColorKey;
+
+    #[test]
+    fn pending_escape_or_enter_wins_over_color_key_on_either_screen() {
+        let picker = ColorPicker::default();
+        let size = (800, 600);
+        let frame = RgbaImage::from_pixel(800, 600, image::Rgba([0, 190, 124, 255]));
+        let selection = Selection::default();
+        let preview = Overlay::from_size(
+            size,
+            1.,
+            View::new(size, size, false),
+            &selection,
+            Target::Png,
+        )
+        .with_loupe(&frame, (200., 150.));
+        picker.presented(&preview);
+        for key in [ColorKey::Hex, ColorKey::Rgb] {
+            let send = |state, pending: [Option<NamedKey>; 2]| {
+                pick_on_key(
+                    &picker,
+                    key,
+                    state,
+                    ModifiersState::empty(),
+                    pending.into_iter(),
+                )
+            };
+            let idle = [None, None];
+            for stop in [NamedKey::Escape, NamedKey::Enter] {
+                for pending in [[Some(stop), None], [None, Some(stop)]] {
+                    // 先按取消或确认，再快速按下并松开 H / R。
+                    assert!(send(ElementState::Pressed, pending).is_none());
+                    assert!(send(ElementState::Released, pending).is_none());
+                    // 先按取色，再按 Esc / Enter，不能晚交付。
+                    assert!(send(ElementState::Pressed, idle).is_none());
+                    assert!(send(ElementState::Released, pending).is_none());
+                    assert!(send(ElementState::Released, idle).is_none());
+                }
+            }
+            assert!(send(ElementState::Pressed, idle).is_none());
+            assert!(send(ElementState::Released, idle).is_some());
+        }
+    }
 }
