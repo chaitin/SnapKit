@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>录屏预览</title>
+<link rel="stylesheet" href="preview.css">
+<script defer src="preview.js"></script>
+</head>
+<body>
+  <main>
+    <section class="stage">
+      <video controls muted playsinline controlslist="nodownload noremoteplayback" disablepictureinpicture preload="auto"></video>
+      <p id="play-error" role="alert" hidden></p>
+    </section>
+    <footer class="panel">
+      <div class="tools">
+        <button id="close" aria-label="关闭">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+        </button>
+        <button id="info" popovertarget="details" aria-label="原片信息">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <circle cx="10" cy="10" r="7.5"/><path d="M10 9v4.5M10 6.5v.1"/>
+          </svg>
+          <span id="summary"></span>
+        </button>
+        <dl id="details" popover>
+          <dt id="source-key"></dt><dd>MP4 · H.264</dd>
+          <dt id="size-key"></dt><dd id="size"></dd>
+          <dt id="duration-key"></dt><dd id="duration"></dd>
+          <dt id="bytes-key"></dt><dd id="bytes"></dd>
+          <dt id="audio-key"></dt><dd id="audio"></dd>
+        </dl>
+      </div>
+      <div class="options" role="group">
+        <select id="format" disabled></select>
+        <span aria-hidden="true"></span>
+        <select id="codec" disabled></select>
+        <button id="save" class="primary" disabled>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v10m-4-4 4 4 4-4M3 12v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>
+          <span id="save-text"></span>
+        </button>
+      </div>
+      <div class="feedback">
+        <p id="notice" role="status"></p>
+        <progress hidden max="100" value="0" aria-labelledby="notice"></progress>
+        <button id="cancel-export" hidden></button>
+      </div>
+      <button id="action" hidden>
+        <span id="action-text"></span>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12m-5-5 5 5-5 5"/></svg>
+      </button>
+    </footer>
+  </main>
+</body>
+</html>

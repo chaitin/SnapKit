@@ -1,4 +1,4 @@
-# SnapKit · 可嵌入的原生截图与标注 SDK
+# SnapKit · 可嵌入的截图、标注与录屏 SDK
 
 SnapKit 让桌面应用在自己的进程内完成截图、选区、标注和导出。Rust 直接引用根 crate，Electron / Node.js 通过 `@chaitin/snapkit` 加载同一套 Rust 实现。默认不启动独立服务、CLI 或网页。宿主控制触发方式、权限和结果去向。
 
@@ -9,9 +9,22 @@ SnapKit 让桌面应用在自己的进程内完成截图、选区、标注和导
 | 框选、标注、PNG / 文件 / 剪贴板 | 支持 | 支持 | 支持 | 系统 Portal 取图后编辑 |
 | 逐屏框选与窗口吸附 | 支持 | 支持 | 支持 | 不提供直接窗口吸附 |
 | 另存为对话框、钉图、滚动拼接 | 嵌入式支持，长图需 12.3+ | 不支持 | 不支持 | 不支持 |
+| 交互录屏（开发版，待完整实机验收） | ScreenCaptureKit 12.3+ | Windows 10 2004+，DXGI | X11 / XFixes | ScreenCast Portal + PipeWire |
 | OCR、翻译和分享 | 宿主提供 | 宿主提供 | 宿主提供 | 宿主提供 |
 
 表格描述源码支持范围，不表示某个安装包包含全部平台。Windows 请用现代 x64 桌面系统，不支持 Windows 7；双屏混合缩放要求宿主启用 PerMonitorV2。Wayland 剪贴板依赖桌面环境。
+
+## 试用录屏（开发版）
+
+以当前源码构建，**已发布的 v0.4.1 包不含录屏**。录屏不需要第二个 SDK 或外部 FFmpeg 程序。截图与录屏互斥，用户从独立入口选择一块屏幕或其固定区域，再确认开始。只生成本地无声 H.264 MP4，不写剪贴板、不上传。区域内新出现的窗口和通知也会被录制。
+
+~~~sh
+cargo run --locked --example library -- record "$PWD/demo.mp4" 15000
+~~~
+
+示例限定 15 秒，目标文件必须不存在。省略末尾的毫秒数则手动结束。看到「正在录制」后，可在启动示例的交互终端**按回车结束并保存**。macOS 也可以点击浮窗的「结束并保存」或菜单栏的「◼ 停止并保存」。不要用 Ctrl+C 强退，视频可能未封装完成。
+
+Node / Electron 使用同一包的 [record 或 startRecording](packages/snapkit/README.md#录屏开发版)，[示例](examples/electron/demo.cjs)包含独立的截图、录屏按钮。[平台限制及真机验收](docs/build.md#录屏验收)请在分发前核对，尤其是 Linux 整屏录制需要可用的桌面状态区。
 
 ## Electron 主进程
 

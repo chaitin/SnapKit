@@ -144,6 +144,9 @@ impl Tool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    RecordMode,
+    RecordCursor,
+    RecordTimer(u8),
     Tool(Tool),
     Undo,
     Redo,
@@ -291,6 +294,9 @@ impl Region {
 
 #[derive(Default)]
 pub struct Selection {
+    #[cfg(not(target_os = "macos"))]
+    pub countdown_until: Option<std::time::Instant>,
+    pub recording: Option<crate::recording::Picker>,
     pub ui: crate::UiOptions,
     pub actions: Vec<crate::HostAction>,
     // None 表示当前后端不提供本地扩展工具。
@@ -356,6 +362,7 @@ impl Selection {
     }
     pub fn reset(&mut self) {
         *self = Self {
+            recording: self.recording,
             actions: std::mem::take(&mut self.actions),
             ui: self.ui,
             features: self.features,
@@ -463,6 +470,15 @@ impl Selection {
         }
     }
     pub fn enabled(&self, action: Action) -> bool {
+        if self.recording.is_some() {
+            use crate::recording::Picker;
+            return match action {
+                Action::Confirm => self.confirmed().is_some_and(Picker::valid_region),
+                Action::RecordTimer(seconds) => Picker::DELAYS.contains(&seconds),
+                Action::RecordCursor | Action::Cancel | Action::RecordMode => true,
+                _ => false,
+            };
+        }
         if !self.visible(action) {
             return false;
         }
@@ -488,6 +504,31 @@ impl Selection {
             Action::ToggleFill => self.style_tool().can_fill(),
             Action::Inert => false,
             _ => true,
+        }
+    }
+    pub fn picker_action(&mut self, action: Action, size: Size) {
+        if self.dragging() || !self.enabled(action) {
+            return;
+        }
+        if let Some(settings) = &mut self.recording {
+            match action {
+                Action::RecordMode => {
+                    self.toolbar_hover = None;
+                    settings.display = !settings.display;
+                    self.region = settings.display.then_some(Region {
+                        x: 0,
+                        y: 0,
+                        width: size.0,
+                        height: size.1,
+                    });
+                    self.hover = None;
+                }
+                Action::RecordCursor => settings.cursor = !settings.cursor,
+                Action::RecordTimer(seconds) => settings.countdown = seconds,
+                _ => {}
+            }
+        } else {
+            self.action(action);
         }
     }
     pub fn action(&mut self, action: Action) {
@@ -685,6 +726,9 @@ impl Selection {
                         CursorIcon::Default
                     };
                 }
+                if self.recording.is_some_and(|picker| picker.display) {
+                    return CursorIcon::Default;
+                }
                 if let Some(grip) = self.grip_at(view, p, scale) {
                     return self.selected_mark().unwrap().grip_cursor(grip);
                 }
@@ -733,6 +777,15 @@ impl Selection {
         let Some(at) = view.pixel(p) else {
             return false;
         };
+        if self.recording.is_some_and(|s| s.display) {
+            self.region = Some(Region {
+                x: 0,
+                y: 0,
+                width: view.image.0,
+                height: view.image.1,
+            });
+            return true;
+        }
         if self.dragging() {
             return false;
         }

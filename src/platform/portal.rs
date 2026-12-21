@@ -19,7 +19,7 @@ use url::Url;
 use super::{MAX_BYTES, MAX_EDGE, MAX_PIXELS, check_size};
 use crate::{Error, Result, Trace};
 
-fn portal_error(error: ashpd::Error) -> Error {
+pub(crate) fn portal_error(error: ashpd::Error) -> Error {
     match error {
         ashpd::Error::Response(ResponseError::Cancelled)
         | ashpd::Error::Portal(PortalError::Cancelled(_)) => Error::Cancelled,
@@ -60,7 +60,7 @@ fn decode(bytes: &[u8]) -> Result<RgbaImage> {
         .map_err(|_| Error::Capture)
 }
 
-async fn until_cancelled<T>(
+pub(crate) async fn until_cancelled<T>(
     cancel: &async_channel::Receiver<()>,
     operation: impl Future<Output = Result<T>>,
 ) -> Result<T> {

@@ -378,12 +378,24 @@ impl Session {
             rx
         });
         let displays = self.displays.clone();
+        #[cfg(target_os = "linux")]
+        let recording = self.owner.as_ref().and_then(|owner| match owner {
+            Owner::Embedded(j) => j
+                .recording
+                .as_ref()
+                .map(|r| (r.portal.clone(), r.options.cursor)),
+            #[cfg(feature = "standalone")]
+            Owner::Client(_) => None,
+        });
         let trace = self.trace.clone();
         let proxy = self.proxy.clone();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let frames = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 #[cfg(target_os = "linux")]
                 if let Some(cancel) = cancel {
+                    if let Some((source, cursor)) = recording {
+                        return source.preview(cursor, cancel).map(|image| vec![image]);
+                    }
                     return platform::portal::capture(&trace, cancel).map(|image| vec![image]);
                 }
                 platform::capture(&displays, &trace)
@@ -394,6 +406,14 @@ impl Session {
             }
             let _ = proxy.send_event(Message::Frames(serial, frames));
         });
+        #[cfg(not(target_os = "macos"))]
+        if let Some(Owner::Embedded(job)) = &mut self.owner
+            && let Some(request) = &mut job.recording
+        {
+            request.preview_worker = Some(worker);
+        }
+        #[cfg(target_os = "macos")]
+        drop(worker);
         let renderer = self.renderer.as_mut().ok_or(Error::Unavailable)?;
         for display in &self.displays {
             self.screens
@@ -512,6 +532,19 @@ impl Session {
         #[cfg(not(target_os = "macos"))]
         if let Some(Owner::Embedded(job)) = &self.owner {
             job.configure(&mut screen.selection, None);
+            if screen.portal
+                && let Some(settings) = &mut screen.selection.recording
+            {
+                settings.reauthorize_cursor = true;
+                if settings.display {
+                    screen.selection.region = Some(Region {
+                        x: 0,
+                        y: 0,
+                        width: frame.width(),
+                        height: frame.height(),
+                    });
+                }
+            }
         }
         let id = renderer.upload(&frame)?;
         self.trace.screen("texture_queued", i);
@@ -570,6 +603,49 @@ impl Session {
             self.trace.screen("first_input", index);
         }
         self.trace.mark("confirmed");
+        #[cfg(not(target_os = "macos"))]
+        if let Some(mut settings) = self.screens[index].selection.recording {
+            if !self.screens[index].selection.enabled(Action::Confirm) {
+                return Ok(());
+            }
+            if settings.countdown > 0 {
+                // 复用当前有焦点的窗口，缩成独立倒计时条。仅截获本窗口的 Esc，
+                // 不使用全局键盘监听，也不把倒计时画面交给采集后端。
+                for (i, s) in self.screens.iter().enumerate() {
+                    if i != index {
+                        s.window.set_visible(false);
+                    }
+                }
+                let s = &mut self.screens[index];
+                let until = Instant::now() + Duration::from_secs(settings.countdown.into());
+                settings.countdown = 0;
+                s.selection.recording = Some(settings);
+                s.selection.countdown_until = Some(until);
+                s.window.set_title("SnapKit Countdown");
+                s.window.set_cursor(CursorIcon::Pointer);
+                s.window.set_min_inner_size(None::<PhysicalSize<u32>>);
+                let size = LogicalSize::new(332., 56.).to_physical::<u32>(s.window.scale_factor());
+                let _ = s.window.request_inner_size(size);
+                if let Some(d) = self.displays.get(index) {
+                    let x = d.origin.0 + (d.size.0 as i32 - size.width as i32) / 2;
+                    s.window
+                        .set_outer_position(winit::dpi::PhysicalPosition::new(x, d.origin.1 + 32));
+                }
+                s.window.focus_window();
+                s.window.request_redraw();
+                self.deadline = None;
+                self.lost_focus = None;
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(50),
+                ));
+                return Ok(());
+            }
+            let display = self.displays.get(index).cloned();
+            if let Some(Owner::Embedded(job)) = self.close_session(el) {
+                job.record_region(display, region, settings);
+            }
+            return Ok(());
+        }
         let screen = &mut self.screens[index];
         let (frame, texture) = screen.frame.take().ok_or(Error::Capture)?;
         let confirmed = if screen.selection.marks.is_empty() {
@@ -610,6 +686,43 @@ impl Session {
     }
 
     fn handle(&mut self, el: &ActiveEventLoop, i: usize, event: WindowEvent) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(active) = self
+            .screens
+            .iter()
+            .position(|s| s.selection.countdown_until.is_some())
+        {
+            if i != active {
+                return Ok(());
+            }
+            let s = &self.screens[i];
+            match event {
+                WindowEvent::CloseRequested
+                | WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } => return Err(Error::Cancelled),
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.logical_key == Key::Named(NamedKey::Escape) =>
+                {
+                    return Err(Error::Cancelled);
+                }
+                WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                    self.renderer
+                        .as_mut()
+                        .ok_or(Error::Unavailable)?
+                        .resize(s.id, size.into());
+                    s.window.request_redraw();
+                }
+                WindowEvent::RedrawRequested if s.view().is_some() => s.draw(
+                    self.renderer.as_mut().ok_or(Error::Unavailable)?,
+                    self.target,
+                    false,
+                )?,
+                _ => {}
+            }
+            return Ok(());
+        }
         let magnifier = self.ready && self.magnifying();
         #[cfg(not(target_os = "macos"))]
         if magnifier {
@@ -1017,10 +1130,37 @@ impl Session {
                                 }
                             }
                             Action::Cancel => return Err(Error::Cancelled),
-                            other => screen.selection.action(other),
+                            #[cfg(target_os = "linux")]
+                            Action::RecordCursor if screen.portal => {
+                                let current = screen.selection.recording.ok_or(Error::Capture)?;
+                                let mut owner = self.close_session(el).ok_or(Error::Cancelled)?;
+                                if let Owner::Embedded(job) = &mut owner
+                                    && let Some(request) = job.recording.as_mut()
+                                {
+                                    request.options.cursor = !current.cursor;
+                                    request.options.countdown_sec = current.countdown;
+                                    request.options.mode = if current.display {
+                                        crate::RecordingMode::Display
+                                    } else {
+                                        crate::RecordingMode::Region
+                                    };
+                                }
+                                // 滑标模式属于本次授权，重新选择后必须再次确认，不能沿用旧矩形。
+                                return self.start(el, owner);
+                            }
+                            other => screen.selection.picker_action(other, view.image),
                         }
                         screen.sync_ime();
                         screen.window.request_redraw();
+                        if action == Action::RecordMode {
+                            for (n, other) in self.screens.iter_mut().enumerate() {
+                                if n != i {
+                                    other.selection.reset();
+                                    other.window.request_redraw();
+                                }
+                            }
+                            return Ok(());
+                        }
                     }
                 } else {
                     if let Some((_, canvas)) = input {
@@ -1129,6 +1269,35 @@ impl ApplicationHandler<Message> for Session {
             self.finish(el, Err(Error::Cancelled));
             return;
         }
+        #[cfg(not(target_os = "macos"))]
+        if let Some((index, until)) = self
+            .screens
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.selection.countdown_until.map(|t| (i, t)))
+        {
+            if Instant::now() >= until {
+                if let Some(settings) = &mut self.screens[index].selection.recording {
+                    settings.countdown = 0;
+                }
+                if let Err(e) = self.confirm(el, index) {
+                    self.finish(el, Err(e));
+                }
+            } else {
+                let screen = &mut self.screens[index];
+                let remaining = until.saturating_duration_since(Instant::now()).as_secs() as u8 + 1;
+                if let Some(settings) = &mut screen.selection.recording
+                    && settings.countdown != remaining
+                {
+                    settings.countdown = remaining;
+                    screen.window.request_redraw();
+                }
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    until.min(Instant::now() + Duration::from_millis(100)),
+                ));
+            }
+            return;
+        }
         let check = Instant::now() + Duration::from_millis(100);
         el.set_control_flow(ControlFlow::WaitUntil(check));
         if let Some(deadline) = self.deadline {
@@ -1202,6 +1371,18 @@ pub(crate) fn submit(job: crate::embedded::Job) -> Result<()> {
     thread::Builder::new()
         .name("snapkit-submit".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
+            let mut job = job;
+            #[cfg(target_os = "linux")]
+            if let Some(request) = &mut job.recording {
+                match crate::recording::linux::Monitor::start() {
+                    Ok(watch) => request.monitor = Some(watch),
+                    Err(e) => {
+                        job.complete(Err(e), &mut None);
+                        return;
+                    }
+                }
+            }
             if let Err(e) = init() {
                 job.complete(Err(e), &mut None);
             } else if !job.active() {

@@ -3,8 +3,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=macos/panel.m");
         println!("cargo:rerun-if-changed=macos/scroll.inc");
+        println!("cargo:rerun-if-changed=macos/record.m");
+        println!("cargo:rerun-if-changed=macos/recording");
         cc::Build::new()
             .file("macos/panel.m")
+            .file("macos/record.m")
+            .file("macos/recording/controls.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("snapkit_panel");

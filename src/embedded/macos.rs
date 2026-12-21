@@ -147,7 +147,7 @@ pub(crate) fn pump_events() {
     }
 }
 
-pub(crate) fn wait_main(rx: &mpsc::Receiver<Result<Capture>>) -> Result<Capture> {
+pub(crate) fn wait_main<T>(rx: &mpsc::Receiver<Result<T>>) -> Result<T> {
     // 已有 Cocoa 主循环的应用必须异步等待，不递归驱动宿主。
     if unsafe { sk_running() } {
         return Err(Error::Unavailable);
@@ -608,7 +608,7 @@ impl Ui {
         self.deadline = Instant::now() + Duration::from_secs(5);
         let displays = self.displays.clone();
         trace.mark("worker_queued");
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             trace.mark("worker_begin");
             let frames = std::panic::catch_unwind(|| platform::capture(&displays, &trace))
                 .unwrap_or(Err(Error::Capture));
@@ -619,6 +619,9 @@ impl Ui {
                 dispatch(serial, |ui| ui.show(frames?));
             });
         });
+        if let Some(request) = self.job.as_mut().and_then(|j| j.recording.as_mut()) {
+            request.preview_worker = Some(worker);
+        }
         // 先发起取帧。首次中文提示的字体发现与抓屏并行，首帧无需等待字体就绪。
         if hints && !self.loading_hints && !render::fonts::loaded(&self.context) {
             self.loading_hints = thread::Builder::new()
@@ -923,6 +926,16 @@ impl Ui {
             return Ok(());
         };
         self.validate()?;
+        if let Some(settings) = self.screens[i].selection.recording {
+            if !self.screens[i].selection.enabled(Action::Confirm) {
+                return Ok(());
+            }
+            let display = self.displays[i].clone();
+            if let Some(job) = self.close_session() {
+                job.record_region(Some(display), region, settings);
+            }
+            return Ok(());
+        }
         let screen = &mut self.screens[i];
         let frame = screen.frame.take().ok_or(Error::Capture)?;
         let confirmed = if screen.selection.marks.is_empty() {
@@ -1113,8 +1126,13 @@ impl Ui {
             }
             0 => {
                 let hover = s.candidates.iter().copied().find(|r| r.contains(canvas));
-                if sel.hover == hover && !lens_changed {
+                // 录屏面板在未框选时就能操作，此时也要刷新选项悬停态。
+                let toolbar_changed = sel.recording.is_some() && sel.toolbar_hover != hit;
+                if sel.hover == hover && !lens_changed && !toolbar_changed {
                     return Ok(());
+                }
+                if toolbar_changed {
+                    sel.toolbar_hover = hit;
                 }
                 sel.hover = hover;
             }
@@ -1161,7 +1179,10 @@ impl Ui {
                                 return self.confirm(i);
                             }
                             Action::Cancel => return Err(Error::Cancelled),
-                            _ => sel.action(a),
+                            _ => {
+                                sel.picker_action(a, view.image);
+                                reset_others = a == Action::RecordMode;
+                            }
                         }
                     }
                 } else {
@@ -1199,6 +1220,9 @@ impl Ui {
         }
         if matches!(kind, 1 | 2 | 6) {
             let hover = Overlay::from_size(display.size, display.scale, view, sel, target).hover(p);
+            if sel.recording.is_some() {
+                sel.toolbar_hover = hover;
+            }
             s.panel.cursor(sel.cursor(view, p, display.scale, hover));
         }
         if self.loupe_pointer.is_some() && !sel.framing() {

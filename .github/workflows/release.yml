@@ -52,8 +52,59 @@ jobs:
           cargo test --locked --all-features
           node --test packages/snapkit/actions.test.cjs examples/electron/snapkit.test.mjs
 
-  native:
+  recording-preview:
     needs: check
+    name: 录屏预览与导出 (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: 检查当前平台的 SDK 文件与取消语义
+        run: node --test packages/snapkit/actions.test.cjs
+      - name: 准备合成片段生成与解码工具
+        run: |
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends ffmpeg xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1
+              ;;
+            macOS)
+              if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+              ;;
+            Windows)
+              if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then choco install ffmpeg -y --no-progress; fi
+              ;;
+          esac
+          ffmpeg -version
+          ffprobe -version
+      - name: 安装独立测试用 Electron，不改变 SDK 发布依赖
+        run: |
+          npm install --prefix "$RUNNER_TEMP/recording-preview" --no-save --ignore-scripts --no-audit --no-fund electron@43.2.0
+          node "$RUNNER_TEMP/recording-preview/node_modules/electron/install.js"
+      - name: 用沙箱窗口验证播放、本地导出和宿主动作
+        run: |
+          command=(node "$RUNNER_TEMP/recording-preview/node_modules/electron/cli.js" scripts/test-recording-preview.cjs)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a "${command[@]}"
+          else
+            "${command[@]}"
+          fi
+
+  native:
+    needs: [check, recording-preview]
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     strategy:
       fail-fast: false

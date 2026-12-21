@@ -65,3 +65,45 @@ macOS 全局快捷键、前后台分段计时和焦点回归见[截图响应与�
 - 在多屏不同缩放下分别启动，跨屏移动鼠标，验证吸附、手动拖选、文字预编辑、标注和导出；测试期间只使用合成内容。仅在专用测试桌面运行会取屏的 tests/windows_dpi.rs。
 - macOS 测试宿主签名、另存、钉图和退出；Wayland 测试拒绝、关闭系统选择器及宿主取消。无桌面 CI 和模拟测试不能替代这些步骤。
 - 宿主联调时使用隔离安装目录。更新原生模块前退出正在加载它的宿主进程，再安装新包。
+## 录屏验收
+
+当前源码使用 OpenH264（随 Rust 依赖从源码构建，需 C++ 编译器）和 MP4 封装库，无音轨，不需要宿主安装编码程序。发布前复核 OpenH264 与 H.264 分发许可、二进制大小及各架构构建。不要把开发版接口和旧版 npm 包混用。
+
+### 独立预览与导出（不采集桌面）
+
+工作流的 `recording-preview` 在 Windows x64、macOS ARM64 / Intel、Linux x64 / ARM64 独立运行。先跑 Node 文件与会话测试，再用标准 Electron 43.2.0 打开隔离的隐藏预览窗口；这些检查不需要构建原生录屏引擎。任一平台不通过，标签和手动构建都不会进入原生制品打包。
+
+本地复现需可执行的 Electron、带 libx264 的 ffmpeg 和 ffprobe。Linux 使用允许 Electron 正常启用沙箱的非 root 环境，并安装 Xvfb 和 xauth。不要为运行测试关闭沙箱。
+
+~~~sh
+node --test packages/snapkit/actions.test.cjs
+# macOS / Windows
+electron scripts/test-recording-preview.cjs
+# Linux 虚拟桌面
+xvfb-run -a electron scripts/test-recording-preview.cjs
+~~~
+
+脚本模拟保存位置，实际调用预览、转码、写盘和解码。1080p 动画与单帧持续 5 秒的静态样本都必须导出 H.264 MP4、VP8 WebM 和 VP9 WebM；核验原片一致性、编码、容器、无音轨、尺寸、帧数和总时长。还检查中文路径、拖动定位、取消、重名保护、选择器联动、只保存关闭与交还宿主的区别。FFmpeg 只用于生成和验收合成片段，不打进 SDK。
+
+### 原生录制与桌面验收
+
+独立预览测试不覆盖实际系统文件对话框、桌面权限、采集、浮条排除及打包签名。发布前仍须分别完成以下验证。
+
+1. 在 macOS 12.3+ 签名宿主、Windows 10 2004+ 的 PerMonitorV2 宿主、Linux X11 和 Wayland 分开跑 Rust 示例及 Electron 主进程示例。每种环境先截图，再录制，再截图。录制中尝试第二次请求应立即得到 BUSY，旧截图取消不能停止录屏。
+2. 单屏整录覆盖四角标记、屏内操作和停止按钮，双屏区域录制覆盖混合缩放、负坐标、奇数宽高和跨窗口移动。控制条不得入片，静止尾段保留时长。逐项检查光标、取消、拒绝权限、显示器断开、锁屏、磁盘满、保存冲突、账号切换及退出。用 ffprobe 验证只有 H.264 视频轨，再解码检查画面。
+3. macOS 验证 ScreenCaptureKit 排除控制面板与边框，切换全屏空间后能通过浮窗和菜单栏保存；Windows 核对 DXGI 与窗口排除能力、控制按钮命中和光标；Linux 在 X11 与 Wayland 分别检查桌面状态项能否直接激活。整屏时系统状态项本身可能被桌面合成器录入，需要在目标桌面核验。Wayland 还需 ScreenCast Portal、PipeWire 和支持请求的光标模式；改变光标模式须重新选屏，拒绝后不回退到 X11。
+4. 测试与生产依赖分开。Linux 容器需 Xvfb、xauth、xdotool、X11 字体、Mesa、FFmpeg、dbus-run-session 以及系统 Python 3 的 dbus、gi 和 GLib 绑定（Debian：dbus-daemon、python3-dbus、python3-gi、gir1.2-glib-2.0）。脚本在私有 D-Bus 与临时虚拟屏幕验证：无监测拒录、锁屏和监测丢失、区域录制、倒计时取消、手动结束、放弃与快速双击、高选区、时长上限、冲突不覆盖和视频解码。不要在真实总线上模拟锁屏。
+5. 真机补验：Windows 拖动控制条到负坐标、屏幕边缘和任务栏后，两个按钮仍完整可见；边框不拦截鼠标且不进入录像。X11 测试 SHAPE 1.1 透明输入区域、左右侧控制条和无空间时两个独立状态项。Wayland 核对状态区的范围示意、坐标与相对授权来源一致，不要求合成器支持全局绝对定位。三端都要验证录屏启动超时，以及取消时初次取帧结束之前不能发起新请求。
+
+~~~sh
+cargo build --locked --example library
+sh scripts/test-recording-x11.sh target/debug/examples/library
+~~~
+
+macOS 可在不读屏的情况下检查浮窗归位、按钮命中、系统停止回调与状态项移除。此测试只操作自己的 AppKit 面板，不替代授权录制与成片回放验证。
+
+~~~sh
+mkdir -p target
+clang -fobjc-arc -fblocks scripts/test-macos-record.m -o target/test-macos-record -framework AppKit -framework CoreMedia -framework CoreVideo -framework ScreenCaptureKit -framework QuartzCore
+target/test-macos-record
+~~~

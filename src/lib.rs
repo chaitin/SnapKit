@@ -6,6 +6,7 @@ mod embedded;
 mod ipc;
 mod output;
 mod platform;
+mod recording;
 mod render;
 #[cfg(any(not(target_os = "macos"), feature = "standalone"))]
 mod session;
@@ -13,6 +14,9 @@ mod session;
 mod tray;
 
 pub use embedded::{Capture, HostAction, Output, PendingCapture, SnapKit};
+pub use recording::{
+    Recording, RecordingControl, RecordingMode, RecordingOptions, RecordingResult, StopReason,
+};
 
 /// 平台支持的本地工具默认可用，宿主可以按请求关闭。不影响指定路径文件输出。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

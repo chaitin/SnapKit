@@ -15,7 +15,7 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(not(target_os = "macos"))]
 use crate::session as backend;
 #[cfg(target_os = "macos")]
@@ -187,6 +187,34 @@ impl SnapKit {
         Ok(pending)
     }
     fn reserve(&self, output: Output) -> Result<(Job, PendingCapture)> {
+        let (job, rx) = self.acquire(output, None)?;
+        let ticket = job.ticket.clone();
+        Ok((job, PendingCapture { ticket, rx }))
+    }
+    /// 提交一次交互式录屏；与截图共用互斥锁，但取消权只属于返回的录屏句柄。
+    pub fn start_recording(&self, options: crate::RecordingOptions) -> Result<crate::Recording> {
+        let locale = options.locale;
+        let (request, recording) = crate::recording::Request::new(options)?;
+        let (mut job, _) = self.acquire(Output::Png, Some(request))?;
+        if !Self::recording_available() {
+            return Err(Error::Unavailable);
+        }
+        job.magnifier = false;
+        job.ui = crate::UiOptions {
+            tooltips: true,
+            locale,
+        };
+        backend::submit(job)?;
+        Ok(recording)
+    }
+    pub fn recording_available() -> bool {
+        crate::recording::available()
+    }
+    fn acquire(
+        &self,
+        output: Output,
+        recording: Option<crate::recording::Request>,
+    ) -> Result<(Job, mpsc::Receiver<Result<Capture>>)> {
         let target = match &output {
             Output::Png => Target::Png,
             Output::Clipboard => Target::Clipboard,
@@ -197,9 +225,12 @@ impl SnapKit {
         let mut slot = self.active.lock().map_err(|_| Error::Unavailable)?;
         BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::Busy)?;
-        *slot = Arc::downgrade(&ticket);
+        if recording.is_none() {
+            *slot = Arc::downgrade(&ticket);
+        }
         let (tx, rx) = mpsc::channel();
         let job = Job {
+            recording: recording.map(Box::new),
             serial: NEXT.fetch_add(1, Ordering::Relaxed),
             target,
             output,
@@ -215,7 +246,7 @@ impl SnapKit {
             ticket: ticket.clone(),
             tx,
         };
-        Ok((job, PendingCapture { ticket, rx }))
+        Ok((job, rx))
     }
     /// 阻塞至用户确认或取消。已有 GUI 事件循环的宿主请用 start + 工作线程。
     pub fn capture(&self, output: Output) -> Result<Capture> {
@@ -256,6 +287,7 @@ impl Drop for PendingCapture {
 }
 
 pub(crate) struct Job {
+    pub recording: Option<Box<crate::recording::Request>>,
     pub magnifier: bool,
     pub ui: crate::UiOptions,
     pub actions: Vec<HostAction>,
@@ -285,6 +317,11 @@ impl Job {
     ) {
         selection.actions.clone_from(&self.actions);
         selection.ui = self.ui;
+        if let Some(request) = &self.recording {
+            selection.recording = Some(request.picker());
+            selection.region = None;
+            selection.portal_full = false;
+        }
         selection.features = supported.map(|supported| crate::LocalFeatures {
             scroll: self.features.scroll && supported.scroll,
             pin: self.features.pin && supported.pin,
@@ -300,7 +337,9 @@ impl Job {
         Ok(())
     }
     pub fn active(&self) -> bool {
-        privacy::allows(self.desktop) && !self.ticket.cancelled.load(Ordering::Acquire)
+        privacy::allows(self.desktop)
+            && !self.ticket.cancelled.load(Ordering::Acquire)
+            && self.recording.as_ref().is_none_or(|r| !r.cancelled())
     }
     fn reply(self, result: Result<Capture>) {
         let tx = self.tx.clone();
@@ -322,6 +361,10 @@ impl Job {
         self.reply(result);
     }
     pub fn complete(self, result: Result<Confirmed>, clipboard: &mut Option<arboard::Clipboard>) {
+        if self.recording.is_some() {
+            self.abort_recording(result.err().unwrap_or(Error::Capture));
+            return;
+        }
         if !self.claim() {
             self.reply(Err(Error::Cancelled));
             return;
@@ -414,6 +457,24 @@ mod tests {
         let b = SnapKit::new();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("图.png");
+        let video = dir.path().join("视频.mp4");
+        let (mut request, recording) =
+            crate::recording::Request::new(crate::RecordingOptions::new(&video)).unwrap();
+        let (release, held) = mpsc::channel();
+        request.preview_worker = Some(std::thread::spawn(move || {
+            let _ = held.recv();
+        }));
+        let (job, _) = a.acquire(Output::Png, Some(request)).unwrap();
+        assert!(!a.cancel());
+        assert!(matches!(b.reserve(Output::Png), Err(Error::Busy)));
+        assert!(recording.control().cancel());
+        assert!(!job.active());
+        job.complete(Err(Error::Cancelled), &mut None);
+        assert!(matches!(b.reserve(Output::Png), Err(Error::Busy)));
+        assert!(!recording.control().finished());
+        release.send(()).unwrap();
+        assert!(matches!(recording.wait(), Err(Error::Cancelled)));
+        assert!(!video.exists());
         let disabled = a.with_magnifier(false);
         let picker = disabled.with_magnifier(true);
         let (job, pending) = a.reserve(Output::File(path.clone())).unwrap();
@@ -432,6 +493,10 @@ mod tests {
         job.complete_color(|| Err(Error::Output));
         assert!(matches!(pending.wait(), Err(Error::Output)));
         let (job, pending) = a.reserve(Output::File(path.clone())).unwrap();
+        assert!(matches!(
+            b.start_recording(crate::RecordingOptions::new(&video)),
+            Err(Error::Busy)
+        ));
         assert!(matches!(b.reserve(Output::Png), Err(Error::Busy)));
         let mut sel = crate::editor::Selection::default();
         let all = crate::LocalFeatures {

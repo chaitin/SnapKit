@@ -101,6 +101,35 @@ impl Engine {
     pub fn cancel(&self) -> bool {
         self.0.cancel()
     }
+    #[napi]
+    pub fn recording_available(&self) -> bool {
+        SnapKit::recording_available()
+    }
+    #[napi]
+    pub fn begin_recording(&self, opts: VideoOptions) -> Result<VideoSession> {
+        let mut options = snapkit::RecordingOptions::new(opts.path);
+        options.mode = match opts.mode.as_str() {
+            "region" => snapkit::RecordingMode::Region,
+            "display" => snapkit::RecordingMode::Display,
+            _ => return Err(js_error(snapkit::Error::Argument)),
+        };
+        options.cursor = opts.cursor;
+        options.countdown_sec = opts
+            .countdown_sec
+            .try_into()
+            .map_err(|_| js_error(snapkit::Error::Argument))?;
+        options.max_duration_ms = opts.max_duration_ms.map(|ms| ms as u64);
+        options.locale = match opts.locale.as_str() {
+            "en-US" => snapkit::Locale::EnUs,
+            "zh-CN" => snapkit::Locale::ZhCn,
+            _ => return Err(js_error(snapkit::Error::Argument)),
+        };
+        let pending = self.0.start_recording(options).map_err(js_error)?;
+        Ok(VideoSession {
+            control: pending.control(),
+            pending: Some(pending),
+        })
+    }
 }
 impl Default for Engine {
     fn default() -> Self {
@@ -126,7 +155,80 @@ impl Task for InitTask {
 // 与 JS 包装层同步变更；不依赖同一发布版本中可能重复的 semver。
 #[napi]
 pub fn api_version() -> u32 {
-    4
+    5
+}
+
+#[napi(object)]
+pub struct VideoOptions {
+    pub path: String,
+    pub mode: String,
+    pub cursor: bool,
+    pub countdown_sec: u32,
+    pub max_duration_ms: Option<f64>,
+    pub locale: String,
+}
+#[napi(object)]
+pub struct VideoResult {
+    pub path: String,
+    pub duration_ms: f64,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: f64,
+    pub reason: String,
+}
+#[napi]
+pub struct VideoSession {
+    control: snapkit::RecordingControl,
+    pending: Option<snapkit::Recording>,
+}
+#[napi]
+impl VideoSession {
+    #[napi]
+    pub fn started(&self) -> bool {
+        self.control.started()
+    }
+    #[napi]
+    pub fn stop(&self) -> bool {
+        self.control.stop()
+    }
+    #[napi]
+    pub fn cancel(&self) -> bool {
+        self.control.cancel()
+    }
+    #[napi]
+    pub fn finish(&mut self) -> Result<AsyncTask<VideoTask>> {
+        Ok(AsyncTask::new(VideoTask(Some(
+            self.pending
+                .take()
+                .ok_or_else(|| js_error(snapkit::Error::Argument))?,
+        ))))
+    }
+}
+pub struct VideoTask(Option<snapkit::Recording>);
+impl Task for VideoTask {
+    type Output = snapkit::RecordingResult;
+    type JsValue = VideoResult;
+    fn compute(&mut self) -> Result<Self::Output> {
+        self.0
+            .take()
+            .ok_or_else(|| js_error(snapkit::Error::Unavailable))?
+            .wait()
+            .map_err(js_error)
+    }
+    fn resolve(&mut self, _env: Env, r: Self::Output) -> Result<Self::JsValue> {
+        Ok(VideoResult {
+            path: r.path.to_string_lossy().into_owned(),
+            duration_ms: r.duration_ms as f64,
+            width: r.width,
+            height: r.height,
+            size_bytes: r.size_bytes as f64,
+            reason: match r.reason {
+                snapkit::StopReason::Stopped => "stopped",
+                snapkit::StopReason::Limit => "limit",
+            }
+            .into(),
+        })
+    }
 }
 
 #[napi(object)]

@@ -1,0 +1,132 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+:root { color-scheme: dark; font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #f6f6fa; background: #191a1f; }
+body { margin: 0; user-select: none; }
+main { display: flex; flex-direction: column; height: 100vh; }
+.stage { position: relative; min-height: 100px; flex: 1; background: #0d0e12; }
+video { width: 100%; height: 100%; object-fit: contain; display: block; }
+#play-error { position: absolute; inset: 30% 24px auto; text-align: center; color: #ffd398; }
+.panel, .tools, .options, .feedback, button { display: flex; align-items: center; }
+.panel {
+  /* 与 src/render/toolbar.rs 的截图工具栏同色。只在操作区使用浅色，不改变播放器。 */
+  --paper: #fcfcfc;
+  --ink: #43474b;
+  --secondary: #656b70;
+  --rule: #dfe1e3;
+  --hover: #edf0f2;
+  --accent: #00be7c;
+  --accent-ink: #007c53;
+  --selected: #d6f6e9;
+  --cancel: #f85252;
+  color-scheme: light; color: var(--ink); background: var(--paper);
+  position: relative; flex-wrap: wrap; gap: 12px 24px; padding: 14px 20px; border-top: 1px solid var(--rule);
+}
+.tools { gap: 4px; margin-right: auto; }
+button, select {
+  height: 36px; padding: 0 12px; border: 0; border-radius: 9px; background: transparent;
+  color: inherit; font: inherit; cursor: pointer;
+}
+button { justify-content: center; gap: 7px; font-weight: 550; }
+button:hover:enabled, select:hover:enabled { background: var(--hover); }
+button svg {
+  width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
+  stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
+}
+.tools button { padding: 0 9px; }
+#close { color: var(--cancel); }
+#info:has(+ :popover-open) { background: var(--hover); }
+#summary { font-size: 13px; font-weight: 450; font-variant-numeric: tabular-nums; }
+#details {
+  position: fixed; inset: auto auto 66px 18px; margin: 0; min-width: 228px; padding: 16px 18px;
+  font-size: 13px; font-variant-numeric: tabular-nums;
+}
+#details, #notice:is([data-kind="error"],[data-kind="saved"]) {
+  background: var(--paper); color: var(--ink); border: 1px solid var(--rule);
+  border-radius: 12px; box-shadow: 0 4px 16px #0002;
+}
+#details:popover-open { display: grid; grid-template-columns: auto 1fr; gap: 10px 24px; }
+@supports (position-area: top) {
+  #details { inset: auto; position-area: block-start span-inline-end; margin-bottom: 10px; }
+}
+dt { color: var(--secondary); }
+dd { margin: 0; text-align: right; }
+/* 一组设置只控制同组的保存按钮；宿主动作在组外。 */
+.options {
+  padding: 3px; border-radius: 13px; border: 1px solid var(--rule); background: white;
+}
+select { min-width: 92px; font-weight: 550; }
+.options > span { width: 1px; height: 16px; background: var(--rule); }
+#save { margin-left: 4px; }
+/* 使用 Chromium 的可定制选择器，保留键盘、读屏、焦点和点外关闭行为。 */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  select, select::picker(select) { appearance: base-select; }
+  select { align-items: center; justify-content: space-between; gap: 8px; }
+  select::picker-icon {
+    content: ''; width: 7px; height: 7px; margin: 0 2px 4px 3px; color: var(--secondary);
+    border: solid currentColor; border-width: 0 1.6px 1.6px 0; transform: rotate(45deg);
+  }
+  select:enabled:open { background: var(--hover); box-shadow: inset 0 0 0 1px var(--rule); }
+  select:open::picker-icon { transform: translateY(4px) rotate(225deg); }
+  select::picker(select) {
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    margin-block: 7px; min-width: max(anchor-size(width), 222px); max-width: calc(100vw - 24px);
+    padding: 5px; border: 1px solid var(--rule); border-radius: 12px; color: var(--ink);
+    background: var(--paper); box-shadow: 0 4px 16px #0002;
+  }
+  select option {
+    display: grid; grid-template-columns: 51px 1fr 14px; align-items: center; gap: 9px;
+    padding: 0 11px; min-height: 40px; cursor: pointer; border-radius: 9px;
+    font-size: 14px; font-weight: 550; background: transparent; color: inherit;
+  }
+  select option + option { margin-top: 2px; }
+  select option::after {
+    content: attr(data-note); grid-column: 2; grid-row: 1; font-size: 12px; font-weight: 400; color: var(--secondary);
+  }
+  select option::checkmark {
+    content: ''; grid-column: 3; grid-row: 1; width: 6px; height: 11px;
+    border: solid var(--accent-ink); border-width: 0 2px 2px 0; transform: translate(3px,-1px) rotate(45deg);
+  }
+  select option:checked { color: var(--accent-ink); background: var(--selected); }
+  select option:checked::after { color: inherit; }
+  select option:not(:checked):hover, select option:not(:checked):focus-visible { background: var(--hover); }
+  select option:focus-visible { outline: 1px solid var(--accent-ink); outline-offset: -1px; }
+  @media (prefers-reduced-motion: no-preference) {
+    select { transition: background-color 120ms, box-shadow 120ms; }
+    select::picker-icon { transition: transform 160ms ease-out; }
+  }
+  @media (forced-colors: active) {
+    select:enabled:open, select option:focus-visible { outline: 2px solid Highlight; }
+  }
+}
+button:active:enabled { transform: scale(0.98); }
+button:disabled, select:disabled { opacity: 0.54; cursor: default; }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
+.primary { padding-inline: 15px; background: var(--selected); color: var(--accent-ink); font-weight: 600; }
+.primary:hover:enabled { background: var(--selected); box-shadow: inset 0 0 0 1px var(--accent); }
+/* 导出进度在原位置替换设置组；结果浮在视频上，不改变播放器尺寸。 */
+.feedback { position: absolute; bottom: calc(100% + 64px); inset-inline: 16px; justify-content: center; pointer-events: none; }
+#notice { margin: 0; font-size: 13px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+#notice:is([data-kind="error"],[data-kind="saved"]) {
+  padding: 9px 15px;
+}
+#notice[data-kind="error"] { color: #b52d31; }
+#notice[data-kind="saved"] { color: var(--accent-ink); }
+.panel:has(progress:not([hidden])) .options { display: none; }
+.feedback:has(progress:not([hidden])) { position: static; height: 44px; gap: 12px; flex: 1 0 280px; pointer-events: auto; }
+progress { flex: 1; width: 0; min-width: 36px; accent-color: var(--accent); }
+@media (forced-colors: none) {
+  progress { appearance: none; height: 6px; }
+  progress::-webkit-progress-bar { background: var(--rule); border-radius: 3px; }
+  progress::-webkit-progress-value { background: var(--accent); border-radius: 3px; }
+}
+#cancel-export { font-size: 13px; white-space: nowrap; }
+#action { height: 40px; border-radius: 11px; margin-left: auto; max-width: 100%; box-shadow: inset 0 0 0 1px var(--rule); }
+#action-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 744px) {
+  #summary { display: none; }
+  .panel { padding: 12px; column-gap: 12px; }
+  select { min-width: 82px; padding-inline: 9px; }
+  .primary { padding-inline: 11px; }
+}
+@media (prefers-reduced-motion: reduce) { button:active:enabled { transform: none; } }

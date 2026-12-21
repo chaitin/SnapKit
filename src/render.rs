@@ -1,6 +1,7 @@
 pub(crate) mod art;
 pub(crate) mod fonts;
 mod loupe;
+mod record;
 pub(crate) use loupe::{ColorKey, ColorPicker, nudge_direction};
 mod toolbar;
 #[cfg(any(not(target_os = "macos"), feature = "standalone"))]
@@ -251,10 +252,14 @@ impl<'a> Overlay<'a> {
         target: Target,
     ) -> Self {
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(size.0 as f32, size.1 as f32));
-        let toolbar_width = toolbar::width(selection);
+        let (toolbar_width, min_height) = if selection.recording.is_some() {
+            record::panel_size(bounds, factor as f32)
+        } else {
+            (toolbar::width(selection), 120.)
+        };
         let scale = (factor as f32)
             .min(bounds.width() / (toolbar_width + 16.))
-            .min(bounds.height() / 120.);
+            .min(bounds.height() / min_height);
         Self {
             inactive: false,
             loupe: None,
@@ -278,6 +283,9 @@ impl<'a> Overlay<'a> {
     }
 
     pub fn hit(&self, point: Point) -> Option<Action> {
+        if self.selection.recording.is_some() {
+            return self.record_hit(point);
+        }
         let sel = self.projected(self.selection.region?);
         if self.selection.dragging() {
             return None;
@@ -285,6 +293,9 @@ impl<'a> Overlay<'a> {
         toolbar::Toolbar::new(self, sel).hit(pos(point))
     }
     pub fn hover(&self, point: Point) -> Option<Action> {
+        if self.selection.recording.is_some() {
+            return self.record_hit(point);
+        }
         let sel = self.projected(self.selection.region?);
         toolbar::Toolbar::new(self, sel).hover(pos(point))
     }
@@ -313,6 +324,27 @@ impl<'a> Overlay<'a> {
 
     fn paint_canvas(&self, p: &egui::Painter, texture: TextureId) {
         let chinese = fonts::chinese(p.ctx(), self.selection.ui);
+        #[cfg(not(target_os = "macos"))]
+        if let Some(until) = self.selection.countdown_until {
+            let seconds = until
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+                + 1;
+            let label = if chinese {
+                format!("{seconds} 秒后录制  ·  单击或 Esc 取消")
+            } else {
+                format!("Recording in {seconds}s  ·  Click or Esc to cancel")
+            };
+            p.rect_filled(self.bounds, 0., Color32::from_rgb(30, 34, 42));
+            p.text(
+                self.bounds.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(14. * self.display_scale),
+                Color32::WHITE,
+            );
+            return;
+        }
         let view = self.view;
         if self.selection.long_image {
             p.rect_filled(self.bounds, 0., Color32::from_rgb(32, 34, 38));
@@ -331,11 +363,26 @@ impl<'a> Overlay<'a> {
             return;
         }
         art::artwork(p, texture, view, self.selection);
-        let dim = Color32::from_black_alpha(116);
+        let dim = if self.selection.recording.is_some() {
+            Color32::from_rgba_unmultiplied(9, 12, 22, 133)
+        } else {
+            Color32::from_black_alpha(116)
+        };
         let scale = self.scale;
         let border = Stroke::new(2. * scale, toolbar::GREEN);
         let preview = self.selection.region.is_none();
-        if let Some(r) = self.selection.region.or(self.selection.hover) {
+        let hovered = match self.selection.recording {
+            Some(picker) if picker.display => Some(crate::editor::Region {
+                x: 0,
+                y: 0,
+                width: view.image.0,
+                height: view.image.1,
+            }),
+            // 在录前选项上移动，不高亮选项栏下方碰巧经过的窗口。
+            Some(_) if self.selection.toolbar_hover.is_some() => None,
+            _ => self.selection.hover,
+        };
+        if let Some(r) = self.selection.region.or(hovered) {
             let sel = self.projected(r);
             for area in [
                 Rect::from_min_max(rect.min, pos2(rect.right(), sel.top())),
@@ -345,7 +392,9 @@ impl<'a> Overlay<'a> {
             ] {
                 p.rect_filled(area, 0., dim);
             }
-            if preview {
+            if let Some(settings) = self.selection.recording {
+                self.paint_record_frame(p, r, settings, chinese);
+            } else if preview {
                 p.rect_stroke(sel, 0., border, StrokeKind::Inside);
             } else {
                 p.rect_stroke(sel, 0., border, StrokeKind::Outside);
@@ -395,6 +444,10 @@ impl<'a> Overlay<'a> {
             }
         } else {
             p.rect_filled(rect, 0., dim);
+        }
+        if let Some(settings) = self.selection.recording {
+            self.paint_record(p, settings, chinese);
+            return;
         }
         #[cfg(target_os = "macos")]
         if self.defer_hint {

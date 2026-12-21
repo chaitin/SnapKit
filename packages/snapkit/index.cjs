@@ -13,9 +13,9 @@ function load() {
   if (process.type === 'renderer') throw new SnapKitError('UNAVAILABLE')
   const platform = process.platform === 'darwin' ? 'darwin-universal' : process.platform + '-' + process.arch
   const addon = require(join(__dirname, 'native', 'snapkit-' + platform + '.node'))
-  if (addon.version?.() !== version || addon.apiVersion?.() !== 4 ||
+  if (addon.version?.() !== version || addon.apiVersion?.() !== 5 ||
       (snapkitBuild && addon.buildId?.() !== snapkitBuild.source) ||
-      !['init','captureWithActions','cancel','pumpEvents','hasPins'].every(k => typeof addon.Engine?.prototype?.[k] === 'function')) {
+      !['init','captureWithActions','cancel','pumpEvents','hasPins','beginRecording','recordingAvailable'].every(k => typeof addon.Engine?.prototype?.[k] === 'function')) {
     throw new SnapKitError('INCOMPATIBLE')
   }
   return new addon.Engine()
@@ -35,7 +35,81 @@ function keepPinsResponsive(engine) {
 function createSnapKit() {
   let engine, warming, active = false
   function native() { return engine ??= load() }
+  async function begin(options, controlled) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Object.keys(options).some(k => !['path','mode','cursor','countdownSec','maxDurationMs','signal','locale'].includes(k))) {
+      throw new SnapKitError('INVALID_ARGUMENT')
+    }
+    const {path, mode = 'region', cursor = true, countdownSec = 3, maxDurationMs, locale = 'zh-CN', signal} = options
+    if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') || !/\.mp4$/i.test(path) ||
+        !['region','display'].includes(mode) || typeof cursor !== 'boolean' || ![0,3,5].includes(countdownSec) ||
+        !['zh-CN','en-US'].includes(locale) || (signal !== undefined && !(signal instanceof AbortSignal)) ||
+        (maxDurationMs !== undefined && (!Number.isSafeInteger(maxDurationMs) || maxDurationMs < 1000))) {
+      throw new SnapKitError('INVALID_ARGUMENT')
+    }
+    if (signal?.aborted) return null
+    if (active) throw new SnapKitError('BUSY')
+    active = true
+    let request, timer, readyTimer
+    const abort = () => request.cancel()
+    const cleanup = () => {
+      clearInterval(timer)
+      clearInterval(readyTimer)
+      signal?.removeEventListener('abort', abort)
+      active = false
+    }
+    try {
+      const instance = native()
+      request = instance.beginRecording({path, mode, cursor, countdownSec, maxDurationMs, locale})
+      if (process.platform === 'darwin' && !process.versions.electron) {
+        timer = setInterval(() => { if (!pinTimer) instance.pumpEvents() }, 10)
+      }
+      signal?.addEventListener('abort', abort, {once:true})
+      const finished = request.finish().catch(error => {
+        const e = asError(error)
+        if (e.code === 'CANCELLED') return null
+        throw e
+      }).finally(cleanup)
+      if (!controlled) return finished
+      const session = Object.freeze({
+        finished,
+        stop() { request.stop(); return finished },
+        cancel() { request.cancel(); return finished },
+      })
+      // 首帧与最终结果可能落在同一轮事件循环，不能漏掉快速完成的录像。
+      return new Promise((resolve, reject) => {
+        finished.then(
+          () => resolve(request.started() ? session : null),
+          error => request.started() ? resolve(session) : reject(error),
+        )
+        readyTimer = setInterval(() => {
+          if (request.started()) { clearInterval(readyTimer); resolve(session) }
+        }, 16)
+      })
+    } catch (err) {
+      request?.cancel()
+      cleanup()
+      throw asError(err)
+    }
+  }
   return Object.freeze({
+    capabilities() {
+      try { return {recording: native().recordingAvailable()} } catch (err) { throw asError(err) }
+    },
+    record(options) { return begin(options, false) },
+    startRecording(options) { return begin(options, true) },
+    async previewRecording(video, options) {
+      if (process.type !== 'browser' || !process.versions.electron) throw new SnapKitError('UNAVAILABLE')
+      if (active) throw new SnapKitError('BUSY')
+      active = true
+      try {
+        return await require('./preview/main.cjs').preview(video, options)
+      } catch (error) {
+        throw asError(error)
+      } finally {
+        active = false
+      }
+    },
     async init() {
       if (warming) return warming
       warming = (async () => {

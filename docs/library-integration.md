@@ -50,6 +50,22 @@ tar -xzf snapkit-0.4.1.crate
 snapkit = { path = "../snapkit-0.4.1" }
 ~~~
 
+## 同一实例发起录屏（开发版，非 v0.4.1）
+
+从当前源码构建。不要混用旧版原生模块。Electron 参考[录屏选项](../packages/snapkit/README.md#录屏开发版)与[独立按钮示例](../examples/electron/demo.cjs)。Rust 非 GUI 宿主可直接使用：
+
+~~~rust
+fn record(path: std::path::PathBuf) -> snapkit::Result<snapkit::RecordingResult> {
+    let kit = snapkit::SnapKit::new(); // 已有实例可直接复用
+    let mut options = snapkit::RecordingOptions::new(path);
+    options.max_duration_ms = Some(60_000);
+    let pending = kit.start_recording(options)?;
+    pending.wait()
+}
+~~~
+
+GUI 宿主在主线程发起，保留 `pending.control()` 后将 `pending.wait()` 移交工作线程。调用 `control.stop()` 请求保存，`control.cancel()` 请求丢弃。返回布尔值只表示请求是否被接收，最终结果以 wait 为准。首帧前可取消，不接受保存。丢弃等待对象会尝试取消本次请求；取消结果为 `Error::Cancelled`。截图的 `kit.cancel()` 不影响录屏。
+
 ## 验证边界（历史记录，不是当前包的验收结果）
 
 已从 tarball 在 Linux ARM64 和 x64 的独立 Node 项目安装，在虚拟桌面验证截图窗口 PID、PNG、剪贴板、标注、文件不覆盖、取消及并发。Electron 43.2.0 的 Node 运行时也通过了同一组交互。完整 Electron GUI 在隔离容器启动时受系统命名空间限制，尚未完成主进程真机验收。不要为此关闭沙箱。macOS 和 Windows 验证了构建及原生模块格式，真实桌面授权、输入法、Wayland 和正式打包签名需在宿主环境验收。库模式下，录屏权限属于各宿主，不共享授权。

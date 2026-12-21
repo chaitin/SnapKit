@@ -25,13 +25,14 @@ function fingerprint() {
   }
   for (const rel of ['Cargo.lock','Cargo.toml','build.rs','src','macos','crates/snapkit-napi/src',
     'crates/snapkit-napi/build.rs','crates/snapkit-napi/Cargo.toml','packages/snapkit/package.json',
-    'packages/snapkit/index.cjs','packages/snapkit/index.mjs','packages/snapkit/index.d.ts']) add(rel)
+    'packages/snapkit/index.cjs','packages/snapkit/index.mjs','packages/snapkit/index.d.ts',
+    'packages/snapkit/preview']) add(rel)
   return hash.digest('hex')
 }
 
 function receipt(target, source) {
   const full = path.join(dir, file(target))
-  return {target, source, version: pkg.version, api: 4, sha256: sha(fs.readFileSync(full))}
+  return {target, source, version: pkg.version, api: 5, sha256: sha(fs.readFileSync(full))}
 }
 
 function record(target, source) {
@@ -39,8 +40,8 @@ function record(target, source) {
   if (target !== host || !targets.includes(target)) throw new Error('必须在目标平台验证原生模块')
   const full = path.join(dir, file(target))
   const addon = require(full)
-  const methods = ['captureWithActions','init','cancel','pumpEvents','hasPins']
-  if (addon.buildId?.() !== source || addon.version?.() !== pkg.version || addon.apiVersion?.() !== 4 ||
+  const methods = ['captureWithActions','init','cancel','pumpEvents','hasPins','beginRecording','recordingAvailable']
+  if (addon.buildId?.() !== source || addon.version?.() !== pkg.version || addon.apiVersion?.() !== 5 ||
       methods.some(k => typeof addon.Engine?.prototype?.[k] !== 'function')) {
     throw new Error(target + ' 原生模块版本、构建来源或接口不符')
   }
@@ -80,6 +81,7 @@ function main([mode, target]) {
     for (const name of ['index.cjs','index.d.ts','index.mjs','README.md']) {
       fs.copyFileSync(path.join(__dirname, name), path.join(stage, name))
     }
+    fs.cpSync(path.join(__dirname,'preview'), path.join(stage,'preview'), {recursive:true})
     for (const name of selected.map(file)) fs.copyFileSync(path.join(dir, name), path.join(stage, 'native', name))
     fs.writeFileSync(path.join(stage, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
     return console.log(stage)

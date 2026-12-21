@@ -17,9 +17,58 @@ CommonJS：`const { snapkit } = require('@chaitin/snapkit')`。项目内有 TS �
 | `await snapkit.capture()` 或 `capture({output:'png'})` | 确认后的 Buffer；取消为 null |
 | `await snapkit.capture({output:'clipboard'})` | 确认复制为 true；取消为 null |
 | `await snapkit.capture({output:'file',path:absolutePath})` | 保存成功为 true；取消为 null。要求绝对路径，不覆盖文件 |
-| `snapkit.cancel()` | 成功请求撤销为 true；无活动请求或已提交为 false |
+| `snapkit.cancel()` | 仅撤销截图。成功请求撤销为 true；无活动请求或已提交为 false |
 
 三种模式都接受可选 signal: AbortSignal。主进程可在应用退出、账户或会话改变时调用 cancel。确认前不会交付像素，不返回桌面底图。禁止自动重放已经发出的截图；剪贴板属于系统共享资源。异常使用 SnapKitError.code：INVALID_ARGUMENT、BUSY、PERMISSION_DENIED、UNAVAILABLE、CAPTURE_FAILED、OUTPUT_FAILED 或 INCOMPATIBLE。请勿记录图片、标注或文件路径。
+
+## 录屏（开发版）
+
+录屏使用同一个 `snapkit` 实例，无需再次初始化。JS 与原生模块须一起构建（绑定版本 5）。在主进程把截图与录屏分别绑定到独立按钮；调用前获取 `snapkit.capabilities().recording`。该值仅表示基础平台支持，不检查用户授权、输出路径、桌面状态区或当前是否空闲。选区、录制及保存期间禁用两个发起按钮；竞争调用会报 `BUSY`，不排队。
+
+~~~js
+// path 是主进程为本次操作分配的绝对 .mp4 路径，必须尚不存在。
+async function onRecordClick(path, signal) {
+  const video = await snapkit.record({ path, signal, countdownSec: 3, maxDurationMs: 60000 })
+  if (video) console.log(video.width, video.height, video.durationMs, video.sizeBytes)
+  return video // 文件由宿主管理，不自动上传或发送
+}
+~~~
+
+如果宿主有自己的停止按钮，**改用** `await snapkit.startRecording({ path, signal })`。两个入口都显示选区和确认界面，不能用来静默录制。首帧前取消返回 `null`；成功开录后返回会话，立即监听 `session.finished`，以便接收用户在控制条结束、系统中断或自动到限。调用 `session.stop()` 保存，`session.cancel()` 放弃，两者都返回同一个 `finished` Promise。首个受理的命令生效，已进入保存阶段不保证能够撤回。
+
+两个入口均接收：`mode`（初始值 `region` 或 `display`）、`cursor`（默认 true）、`countdownSec`（0、3、5，默认 3）、`maxDurationMs`（可选，整数且至少 1000）、`locale`（zh-CN 或 en-US）和 `signal`。不接受任何音源选项。选区最小 64 × 64，固定位置，不跟随窗口移动；屏幕上位于区域内的其他窗口、状态项和通知也可能进入视频。Wayland 改变鼠标设置会重新请求系统选屏，须重新确认范围。
+
+成功结果为 `{ path, width, height, durationMs, sizeBytes, reason }`，原因是 `stopped` 或 `limit`。标准 MP4，H.264、无音轨，目标 30 fps，长短边上限 1920 × 1080，奇数边补齐，不扩大录制区域。取消为 `null`；无法开启安全控制入口或后端不可用时会失败。退出、切换账号时撤销本次 AbortSignal 并等待结束，交付前再核对账号，不得将迟到结果发给新账号。不要向渲染进程暴露任意文件路径。
+
+macOS：首帧后可通过控制条「结束并保存」或菜单栏「◼ 停止并保存」结束。系统报告用户主动停止共享时，有首帧则保存，否则取消。锁屏、切换用户和异常中断不走主动保存路径。
+
+### Electron 独立预览和本地导出
+
+在 Electron 主进程、app 就绪后显式调用。沿用本次录屏的结果和撤销信号，不需要宿主注册协议或提供播放器。普通 Node 和 Rust 的录制返回值、默认行为不变。
+
+~~~js
+// video 来自同一次 record() 或 session.finished，不能使用渲染进程传入的路径。
+if (video) {
+  const choice = await snapkit.previewRecording(video, {
+    locale: 'zh-CN', signal, actionLabel: '去发送',
+  })
+  if (choice === 'action' && !signal.aborted) {
+    // 在宿主内再次检查账号和会话，再让用户确认是否发送原始 MP4。
+  }
+}
+~~~
+
+- 不传 actionLabel 时只有保存和关闭。保存成功后可再次导出或点宿主动作；返回 'action' 表示用户点了该动作，'saved' 表示至少保存一次后关闭，null 表示未保存关闭或信号撤销。预览不上传、不删除原片，原片的回收由调用者负责。已成功导出的文件独立保留。示例只删除自己创建的原片，预览异常时保留原片并提示恢复路径。
+- WebM 转码到文件同步阶段仍可取消。最终提交操作一旦发出不能撤回；此时关闭窗口会等提交结束再返回实际保存状态。撤销整个预览的 signal 仍优先返回 null。
+- 默认 MP4 / H.264 是逐字节保存原片；选择 WebM 后可选 VP9 或 VP8，视频仍然无声。仅支持本 SDK 生成的单轨 AVC MP4，不是外部媒体转换器。保存只提交完整的新文件，不覆盖同名文件；目标文件系统须支持硬链接。
+- 随包的 preview/ 包含独立窗口、沙箱预加载、样本读取和 WebM 封装，无额外动态库或运行时下载。标准 Electron 使用随 Chromium 提供的 WebCodecs 软件编码器，无需另装 FFmpeg。自定义精简运行时按实际可用编解码能力显示选项。产品仍需按目标平台核验 Electron 和原有 OpenH264 的分发许可。
+- 预览期间同一个句柄保持忙碌。关闭、退出、切换账号或其他撤销场景请触发 signal 并等待 Promise 结束后再清理原片。完整示例见 examples/electron/demo.cjs。
+- 开发验证：使用标准 Electron 在仓库根目录执行 `electron scripts/test-recording-preview.cjs`。该测试通过本机 ffmpeg/ffprobe 合成和校验 1080p 片段，不采集屏幕，覆盖拖动、两种选择器联动、转码取消、同名保护与宿主动作。这两个命令只用于验收，不是 SDK 依赖。
+
+Linux：录屏依赖可用的 logind 登录会话或支持 GetActive / ActiveChanged 的桌面屏保服务。没有可用监测源时返回 UNAVAILABLE，录制中锁屏或监测断开会丢弃本次录像。截图不受此限制。
+
+- X11 在选区外绘制可穿透边线，优先将控制条放在上下方，没有空间时放在左右。点击放弃后在另一个按钮上确认。整屏或无法放下控制条时需要支持直接激活的 StatusNotifierItem：录制图标用于保存，独立删除图标用于放弃，变成警告图标后在 0.5–5 秒内再次点击才会丢弃。
+- Wayland 使用桌面状态项，单击保存，菜单可放弃。区域录制时显示范围示意图、尺寸与相对坐标；不对系统选屏推断桌面绝对位置，不绘制可能被录入的桌面浮层。图标和菜单的显示取决于桌面环境。建议宿主使用 `startRecording` 提供备用停止和放弃按钮。
 
 ## 截图工具与扩展动作
 
