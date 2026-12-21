@@ -83,7 +83,7 @@ fn main() -> snapkit::Result<()> {
 - macOS 使用 AppKit 原生面板和 Metal 图层，不替换宿主应用代理。宿主需拥有自己的屏幕录制权限并在分发时签名。Windows 和 Linux 使用本进程内的 winit UI 线程；已创建另一个 winit 事件循环的宿主需先验证兼容性。Windows 宿主应开启每显示器 DPI 感知。Linux 需图形会话、图形驱动及对应动态库；X11 / Wayland 分别使用 XCap 和交互式 Portal。没有桌面会话时初始化可失败。
 - 按住左键拖选，点击可信窗口候选可吸附。选区工具下可拖动选区或八个手柄调整。浮动工具栏跟随选区。1 到 8：选区、矩形、椭圆、箭头、画笔、文字、马赛克、橡皮。
 - 框选说明和工具提示默认关闭。Rust 可按次传入 `kit.start_with_options(output, &[], snapkit::UiOptions { tooltips: true, locale: snapkit::Locale::EnUs })`，语言可选 `ZhCn` 或 `EnUs`；Node / Electron 用 `capture({ tooltips: true, locale: 'en-US' })`。
-- 像素放大镜（开发版 SDK 默认开启）：框选前和拖选时查看原图像素，松开完成选区后隐藏。框选前按 H 复制 HEX、R 复制 RGB 文本，结束请求且不输出图片（Rust 返回 `Capture::Handled`，JS 返回 `null`）。如需关闭，Node / Electron 用 `capture({ magnifier: false })`，Rust 用 `kit.with_magnifier(false).start(Output::Png)?`。详见[使用说明](packages/snapkit/README.md#像素放大镜与取色)。
+- 像素放大镜（开发版 SDK 默认开启）：在框选前、拖选和拖动绿色边框或手柄时显示。用 WASD 逐像素微调准星；框选前单按 Shift 切换 HEX / RGB，按 C 复制显示的颜色并结束请求（Rust 返回 `Capture::Handled`，JS 返回 `null`）。框选后 C / W 恢复标注快捷键。如需关闭，Node / Electron 用 `capture({ magnifier: false })`，Rust 用 `kit.with_magnifier(false).start(Output::Png)?`。详见[使用说明](packages/snapkit/README.md#像素放大镜与取色)。
 - 点击或拖动属性栏滑杆调节粗细（3、5、8 三档），自动吸附到最近的刻度。矩形、椭圆可点方块切换实心填充，调节线宽恢复描边。马赛克和橡皮只显示大小滑杆。C 换颜色、W 在常用粗细间切换、Z / Y 撤销重做。编辑文字时先选词，再点击画布其他位置或按 Enter 结束当前段落。绿勾仅用于完成截图，编辑文字时不可用。Esc 先取消文字草稿，再取消截图。红叉或右键取消截图。Wayland 图片默认全选。只有确认后才返回图片。马赛克不能保证不可逆脱敏。
 - 单图最多 3200 万像素，合计最多 6400 万，单边最多 16384，受实际 GPU 限制。PNG 上限 64 MiB。工具栏、选框和手柄不会写入导出图片。
 

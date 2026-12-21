@@ -36,24 +36,26 @@ static NSEvent *key(NSWindow *window, unsigned short code, NSString *value, NSEv
 static void checkColorKeys(void) {
     ShortcutProbe *probe=[[ShortcutProbe alloc] initWithFrame:NSZeroRect];
     probe.keys=[NSMutableArray array];
-    [probe keyDown:key(nil,4,@"h",NSEventModifierFlagCommand)];
-    [probe keyDown:key(nil,15,@"r",NSEventModifierFlagControl)];
-    [probe keyDown:key(nil,4,@"H",NSEventModifierFlagShift)];
-    [probe keyDown:key(nil,15,@"r",NSEventModifierFlagOption)];
-    assert(probe.keys.count==0);
-    [probe keyDown:key(nil,4,@"h",0)];
-    [probe keyDown:key(nil,15,@"r",0)];
-    [probe keyDown:key(nil,8,@"c",0)];
-    assert(([probe.keys isEqualToArray:@[@"h",@"r",@"c"]]));
+    [probe keyDown:key(nil,8,@"c",NSEventModifierFlagCommand)];
+    [probe keyDown:key(nil,8,@"c",NSEventModifierFlagControl)];
+    [probe keyDown:key(nil,8,@"C",NSEventModifierFlagShift)];
+    [probe keyDown:key(nil,13,@"w",NSEventModifierFlagOption)];
+    assert(([probe.keys isEqualToArray:@[@"cancel",@"cancel",@"cancel",@"cancel"]]));
     [probe.keys removeAllObjects];
-    for (NSString *value in @[@"h",@"r",@"H"]) {
+    [probe flagsChanged:key(nil,56,@"",NSEventModifierFlagShift)];
+    [probe flagsChanged:key(nil,56,@"",0)];
+    [probe keyDown:key(nil,13,@"w",0)];
+    [probe keyDown:key(nil,8,@"c",0)];
+    assert(([probe.keys isEqualToArray:@[@"shift",@"up:shift",@"w",@"c"]]));
+    [probe.keys removeAllObjects];
+    for (NSString *value in @[@"c",@"C"]) {
         [probe keyUp:[NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint
-            modifierFlags:[value isEqualToString:@"H"] ? NSEventModifierFlagShift : 0
+            modifierFlags:[value isEqualToString:@"C"] ? NSEventModifierFlagShift : 0
             timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil
             characters:value charactersIgnoringModifiers:value isARepeat:NO
-            keyCode:[value isEqualToString:@"r"] ? 15 : 4]];
+            keyCode:8]];
     }
-    assert(([probe.keys isEqualToArray:@[@"up:h",@"up:r",@"cancel"]]));
+    assert(([probe.keys isEqualToArray:@[@"up:c",@"cancel"]]));
 }
 
 int main(void) { @autoreleasepool {

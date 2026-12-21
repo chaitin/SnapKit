@@ -6,7 +6,7 @@ extern void sk_input(uint64_t serial, size_t index, int kind, double x, double y
 enum { Move, Down, Up, Confirm, Escape, Cancel, Shortcut, Text, Preedit, Delete, Tick, SavePath, ScrollResume, ScrollUndo, ScrollDone, Back, ScrollEdit, ColorKeyUp };
 static const NSEventModifierFlags colorModifiers = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
 static BOOL isColorKey(NSString *key) {
-    return [key isEqualToString:@"h"] || [key isEqualToString:@"r"];
+    return [key isEqualToString:@"c"];
 }
 
 @interface SnapKitOverlayPanel : NSPanel
@@ -193,11 +193,22 @@ static NSString *normalizedText(NSString *value) {
         if(!e.isARepeat)[self emit:e.keyCode==53?Escape:Confirm at:NSZeroPoint text:nil];
     } else if (!e.isARepeat) {
         NSString *key=e.charactersIgnoringModifiers.lowercaseString;
-        if (isColorKey(key) && (self.editor || (e.modifierFlags & colorModifiers))) {
+        if ((isColorKey(key) || (key.length==1 && [@"wasd" containsString:key]))
+            && (self.editor || (e.modifierFlags & colorModifiers))) {
+            [self emit:ColorKeyUp at:NSZeroPoint text:nil];
             return;
         }
         if ((e.modifierFlags & NSEventModifierFlagShift) && [key isEqualToString:@"z"]) key=@"y";
         [self emit:Shortcut at:self.window.mouseLocationOutsideOfEventStream text:key];
+    }
+}
+- (void)flagsChanged:(NSEvent *)e {
+    if (self.editor) { [super flagsChanged:e]; return; }
+    NSEventModifierFlags flags=e.modifierFlags & colorModifiers;
+    if ((e.keyCode==56 || e.keyCode==60) && !(flags & ~NSEventModifierFlagShift)) {
+        [self emit:flags ? Shortcut : ColorKeyUp at:NSZeroPoint text:@"shift"];
+    } else {
+        [self emit:ColorKeyUp at:NSZeroPoint text:nil];
     }
 }
 - (void)keyUp:(NSEvent *)e {

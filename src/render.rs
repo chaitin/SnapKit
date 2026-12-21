@@ -1,7 +1,7 @@
 pub(crate) mod art;
 pub(crate) mod fonts;
 mod loupe;
-pub(crate) use loupe::{ColorKey, ColorPicker};
+pub(crate) use loupe::{ColorKey, ColorPicker, nudge_direction};
 mod toolbar;
 #[cfg(any(not(target_os = "macos"), feature = "standalone"))]
 use std::{

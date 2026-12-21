@@ -755,7 +755,7 @@ impl Ui {
                             && s.selection.region.is_none()
                             && !s.selection.dragging()
                         {
-                            let p = ui.displays[i].local(p);
+                            let p = s.picker.canvas_point(ui.displays[i].local(p));
                             s.selection.hover =
                                 s.candidates.iter().copied().find(|r| r.contains(p));
                         }
@@ -792,7 +792,7 @@ impl Ui {
             && i == slot
             && let Some(frame) = &s.frame
         {
-            overlay = overlay.with_loupe(frame, point);
+            overlay = s.picker.preview(overlay, frame, point);
         }
         Ok(overlay)
     }
@@ -995,16 +995,23 @@ impl Ui {
         let p = window_to_pixels(window_point, display.size.1, display.scale);
         let mut lens_changed = false;
         if job.magnifier {
-            // 键盘焦点可能还在另一屏。只接受同一屏、同一按键的完整按下和松开。
-            if matches!(kind, 6 | COLOR_KEY_UP)
-                && let Some(key) = ColorKey::parse(text)
+            let framing = self.screens.iter().all(|s| s.selection.framing());
+            if matches!(kind, 1 | 3 | 4 | 6 | 9) || (kind == COLOR_KEY_UP && text.is_empty()) {
+                for screen in &self.screens {
+                    screen.picker.cancel_key();
+                }
+            }
+            // 框选完成后 C / W 必须交回原有标注工具。键盘焦点可能还在另一屏。
+            if framing
+                && matches!(kind, 6 | COLOR_KEY_UP)
+                && let Some((slot, raw)) = self.loupe_pointer
             {
-                if let Some((slot, _)) = self.loupe_pointer {
-                    let blocked = self.screens.iter().any(|s| {
-                        !s.selection.framing() || s.selection.dragging() || s.button.is_some()
-                    }) || (self.displays.len() > 1
+                let blocked = self.screens.iter().any(|s| s.button.is_some())
+                    || (self.displays.len() > 1
                         && !platform::cursor()
                             .is_some_and(|cursor| self.displays[slot].contains(cursor)));
+                if let Some(key) = ColorKey::parse(text) {
+                    let blocked = blocked || self.screens.iter().any(|s| s.selection.dragging());
                     if let Some(color) = self.screens[slot].picker.key(key, kind == 6, blocked) {
                         self.validate()?;
                         if let Some(job) = self.close_session() {
@@ -1012,18 +1019,37 @@ impl Ui {
                                 crate::output::copy_color(color, &mut self.clipboard)
                             });
                         }
+                    } else if key == ColorKey::Shift && kind == COLOR_KEY_UP && !blocked {
+                        self.draw(slot)?;
                     }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            if matches!(kind, 1 | 3 | 4 | 6 | 9 | COLOR_KEY_UP) {
-                for screen in &self.screens {
-                    screen.picker.cancel_key();
+                if kind == 6
+                    && let Some(delta) = render::nudge_direction(text)
+                {
+                    let screen = &mut self.screens[slot];
+                    let view = screen.view(&self.displays[slot]);
+                    if !blocked
+                        && let Some(at) =
+                            screen.picker.nudge(&mut screen.selection, view, raw, delta)
+                    {
+                        if !screen.selection.dragging()
+                            && let Some(pixel) = view.pixel(at)
+                        {
+                            screen.selection.hover = screen
+                                .candidates
+                                .iter()
+                                .copied()
+                                .find(|r| r.contains(pixel));
+                        }
+                        self.draw(slot)?;
+                    }
+                    return Ok(());
                 }
             }
             if matches!(kind, 0..=2) {
                 let previous = self.loupe_pointer;
-                let tracking = kind == 1 || self.screens.iter().all(|s| s.selection.framing());
+                let tracking = kind == 1 || framing;
                 self.loupe_pointer = tracking.then_some((i, p));
                 lens_changed = previous != self.loupe_pointer;
                 if let Some((old, _)) = previous
@@ -1037,10 +1063,10 @@ impl Ui {
         let s = &mut self.screens[i];
         let view = s.view(display);
         let overlay = Overlay::from_size(display.size, display.scale, view, &s.selection, target);
-        let hit = if kind == 0 {
-            overlay.hover(p)
-        } else {
-            overlay.hit(p)
+        let (hit, canvas) = match kind {
+            0 => (overlay.hover(p), s.picker.canvas_point(p)),
+            1 | 2 => s.picker.button_input(&overlay, p, kind == 1),
+            _ => (None, p),
         };
         // 滑杆在按下时接管手势，越出属性栏仍然调节，直到松开。
         if (kind == 1 && hit == Some(Action::SizeSlider))
@@ -1077,7 +1103,7 @@ impl Ui {
             s.panel.cursor(sel.cursor(view, p, display.scale, hit));
         }
         match kind {
-            0 if sel.dragging() => sel.drag(view, p),
+            0 if sel.dragging() => sel.drag(view, canvas),
             0 if sel.region.is_some() => {
                 if sel.toolbar_hover == hit {
                     return Ok(());
@@ -1086,7 +1112,7 @@ impl Ui {
                 return self.draw(i);
             }
             0 => {
-                let hover = s.candidates.iter().copied().find(|r| r.contains(p));
+                let hover = s.candidates.iter().copied().find(|r| r.contains(canvas));
                 if sel.hover == hover && !lens_changed {
                     return Ok(());
                 }
@@ -1096,12 +1122,12 @@ impl Ui {
                 s.button = hit;
                 if hit.is_none() {
                     if sel.region.is_none() && !sel.dragging() {
-                        sel.hover = s.candidates.iter().copied().find(|r| r.contains(p));
+                        sel.hover = s.candidates.iter().copied().find(|r| r.contains(canvas));
                     }
                     reset_others = if text == "draw" {
-                        sel.press_new(view, p, display.scale)
+                        sel.press_new(view, canvas, display.scale)
                     } else {
-                        sel.press(view, p, display.scale)
+                        sel.press(view, canvas, display.scale)
                     };
                 }
             }
@@ -1139,7 +1165,7 @@ impl Ui {
                         }
                     }
                 } else {
-                    sel.drag(view, p);
+                    sel.drag(view, canvas);
                     sel.release();
                 }
             }
@@ -1184,6 +1210,7 @@ impl Ui {
                 if other != i {
                     let other_screen = &mut self.screens[other];
                     other_screen.selection.reset();
+                    other_screen.picker.clear();
                     other_screen.button = None;
                     let other_view = other_screen.view(&self.displays[other]);
                     other_screen.panel.sync_editor(

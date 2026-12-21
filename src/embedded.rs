@@ -94,7 +94,8 @@ impl SnapKit {
         Self::default()
     }
     /// 像素放大镜默认开启。此设置只影响返回的句柄，两个句柄共享取消权。
-    /// 开启后，在开始拖选前按 H 或 R 会将当前像素的 HEX 或 RGB 文本复制到剪贴板。
+    /// 框选前单按 Shift 切换 HEX/RGB，按 C 复制当前显示的色值并结束请求。
+    /// 使用 W/A/S/D 微调准星，不移动系统鼠标。完成选区后 C/W 恢复标注快捷键。
     #[must_use]
     pub fn with_magnifier(&self, enabled: bool) -> Self {
         Self {

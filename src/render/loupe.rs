@@ -6,17 +6,10 @@ const COLS: i32 = 19;
 const ROWS: i32 = 11;
 const CELL: f32 = 8.;
 const WIDTH: f32 = 168.;
-const HEIGHT: f32 = 166.;
+const HEIGHT: f32 = 148.;
 
-// 反投影可能把整数边界算成 127.99999999999999。只吸附浮点误差，
-// 其余位置仍落在当前像素内；右、下边界属于留白，不能夹到末像素。
+// 右、下边界属于留白，不能夹到末像素。
 fn pixel_index(value: f64, limit: u32) -> Option<u32> {
-    let nearest = value.round();
-    let value = if (value - nearest).abs() < 1e-7 {
-        nearest
-    } else {
-        value
-    };
     (0.0..f64::from(limit))
         .contains(&value)
         .then_some(value as u32)
@@ -29,23 +22,18 @@ pub(super) struct Loupe<'a> {
     rect: Rect,
     scale: f32,
     pickable: bool,
+    format: ColorFormat,
+    reticle: Option<Pos2>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ColorKey {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ColorFormat {
+    #[default]
     Hex,
     Rgb,
 }
 
-impl ColorKey {
-    pub(crate) fn parse(key: &str) -> Option<Self> {
-        match key {
-            "h" | "H" => Some(Self::Hex),
-            "r" | "R" => Some(Self::Rgb),
-            _ => None,
-        }
-    }
-
+impl ColorFormat {
     fn format(self, [r, g, b]: [u8; 3]) -> String {
         match self {
             Self::Hex => format!("#{r:02X}{g:02X}{b:02X}"),
@@ -54,23 +42,163 @@ impl ColorKey {
     }
 }
 
-// 每块屏幕独立记录已提交的色值，不保留底图、指针或窗口引用。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorKey {
+    Copy,
+    Shift,
+}
+
+impl ColorKey {
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        match key {
+            "c" | "C" => Some(Self::Copy),
+            "shift" => Some(Self::Shift),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn nudge_direction(key: &str) -> Option<Point> {
+    match key {
+        "w" | "W" => Some((0., -1.)),
+        "a" | "A" => Some((-1., 0.)),
+        "s" | "S" => Some((0., 1.)),
+        "d" | "D" => Some((1., 0.)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    format: ColorFormat,
+    rgb: [u8; 3],
+}
+
+#[derive(Clone, Copy)]
+enum Aim {
+    Hover { origin: Point, point: Point },
+    Drag { offset: Point },
+}
+
+// 每屏独立记录已提交颜色与键盘微调位置，不持有底图或窗口引用。
 #[derive(Default)]
 pub(crate) struct ColorPicker {
-    shown: Cell<Option<[u8; 3]>>,
-    held: Cell<Option<(ColorKey, [u8; 3])>>,
+    aim: Cell<Option<Aim>>,
+    format: Cell<ColorFormat>,
+    shown: Cell<Option<Sample>>,
+    held: Cell<Option<(ColorKey, Sample)>>,
 }
 
 impl ColorPicker {
+    pub(crate) fn preview<'a>(
+        &self,
+        mut overlay: Overlay<'a>,
+        frame: &'a RgbaImage,
+        raw: Point,
+    ) -> Overlay<'a> {
+        let point = self.canvas_point(raw);
+        if !overlay.inactive
+            && overlay.selection.framing()
+            && overlay.hit(raw).is_none()
+            && frame.dimensions() == overlay.view.image
+            && let Some(center) = overlay.image_pixel(point)
+            && let Some((rect, scale)) = placement(
+                overlay.bounds,
+                overlay.bounds.clamp(pos(point)),
+                overlay.display_scale,
+            )
+        {
+            // 微调手柄时，鼠标热区不一定在边线上。画布准星与镜内中心使用同一个原图像素。
+            let reticle = (point != raw).then(|| {
+                let (x, y) = center;
+                pos(overlay.view.project_point((x as f64 + 0.5, y as f64 + 0.5)))
+            });
+            overlay.loupe = Some(Loupe {
+                frame,
+                center,
+                rect,
+                scale,
+                pickable: !overlay.selection.dragging(),
+                format: self.format.get(),
+                reticle,
+            });
+        }
+        overlay
+    }
+
+    // 框选前的微调只确定起点。拖动中产生的偏移则跟随实际鼠标，直到松手。
+    pub(crate) fn canvas_point(&self, raw: Point) -> Point {
+        match self.aim.get() {
+            Some(Aim::Drag { offset }) => (raw.0 + offset.0, raw.1 + offset.1),
+            Some(Aim::Hover { origin, point }) if origin == raw => point,
+            Some(Aim::Hover { .. }) => {
+                self.aim.set(None);
+                raw
+            }
+            None => raw,
+        }
+    }
+
+    // 按下和松开都只用真实鼠标命中工具栏。松开时先取画布终点，再清理微调，不等下一帧。
+    pub(crate) fn button_input(
+        &self,
+        overlay: &Overlay<'_>,
+        raw: Point,
+        pressed: bool,
+    ) -> (Option<Action>, Point) {
+        let hit = overlay.hit(raw);
+        let framing = hit.is_none() && overlay.selection.framing();
+        let point = if framing { self.canvas_point(raw) } else { raw };
+        if !pressed || !framing {
+            self.clear();
+        }
+        (hit, point)
+    }
+
+    pub(crate) fn nudge(
+        &self,
+        selection: &mut Selection,
+        view: View,
+        raw: Point,
+        delta: Point,
+    ) -> Option<Point> {
+        if !selection.framing() || (!selection.dragging() && self.shown.get().is_none()) {
+            return None;
+        }
+        let at = view.pixel(self.canvas_point(raw))?;
+        let point = view.project_point(selection.nudge_point(at, delta, view.image));
+        self.cancel_key();
+        if selection.dragging() {
+            self.aim.set(Some(Aim::Drag {
+                offset: (point.0 - raw.0, point.1 - raw.1),
+            }));
+            selection.drag(view, point);
+        } else {
+            self.aim.set(Some(Aim::Hover { origin: raw, point }));
+        }
+        Some(point)
+    }
+
     pub(crate) fn presented(&self, overlay: &Overlay<'_>) {
-        if let Some(color) = overlay.pickable_sample() {
-            self.shown.set(Some(color));
+        if let Some(sample) = overlay.pickable_sample() {
+            self.shown.set(Some(sample));
+        } else {
+            self.hide(overlay.selection);
+        }
+    }
+
+    pub(crate) fn hide(&self, selection: &Selection) {
+        if selection.dragging() && selection.framing() {
+            // 放大镜临时隐藏或指针越界时，拖动仍在进行，不能撤销已生效的位移。
+            self.shown.set(None);
+            self.cancel_key();
         } else {
             self.clear();
         }
     }
 
     pub(crate) fn clear(&self) {
+        self.aim.set(None);
         self.shown.set(None);
         self.cancel_key();
     }
@@ -85,10 +213,16 @@ impl ColorPicker {
             self.cancel_key();
         } else if pressed {
             self.held.set(self.shown.get().map(|color| (key, color)));
-        } else if let Some((held, color)) = self.held.take()
+        } else if let Some((held, sample)) = self.held.take()
             && held == key
         {
-            return Some(key.format(color));
+            match key {
+                ColorKey::Copy => return Some(sample.format.format(sample.rgb)),
+                ColorKey::Shift => self.format.set(match self.format.get() {
+                    ColorFormat::Hex => ColorFormat::Rgb,
+                    ColorFormat::Rgb => ColorFormat::Hex,
+                }),
+            }
         }
         None
     }
@@ -96,7 +230,7 @@ impl ColorPicker {
 
 impl<'a> Overlay<'a> {
     fn image_pixel(&self, point: Point) -> Option<(u32, u32)> {
-        let (x, y) = self.view.pixel(point)?;
+        let (x, y) = self.selection.framing_pixel(self.view.pixel(point)?);
         Some((
             pixel_index(x, self.view.image.0)?,
             pixel_index(y, self.view.image.1)?,
@@ -108,30 +242,16 @@ impl<'a> Overlay<'a> {
         self.image_pixel(point).is_some()
     }
 
-    pub(crate) fn with_loupe(mut self, frame: &'a RgbaImage, point: Point) -> Self {
-        if !self.inactive
-            && self.selection.framing()
-            && self.hit(point).is_none()
-            && frame.dimensions() == self.view.image
-            && let Some(center) = self.image_pixel(point)
-            && let Some((rect, scale)) = placement(self.bounds, pos(point), self.display_scale)
-        {
-            self.loupe = Some(Loupe {
-                frame,
-                center,
-                rect,
-                scale,
-                pickable: !self.selection.dragging(),
-            });
-        }
-        self
+    #[cfg(test)]
+    pub(crate) fn with_loupe(self, frame: &'a RgbaImage, point: Point) -> Self {
+        ColorPicker::default().preview(self, frame, point)
     }
 
-    fn pickable_sample(&self) -> Option<[u8; 3]> {
-        self.loupe
-            .as_ref()
-            .filter(|l| l.pickable)
-            .map(Loupe::sample)
+    fn pickable_sample(&self) -> Option<Sample> {
+        self.loupe.as_ref().filter(|l| l.pickable).map(|l| Sample {
+            format: l.format,
+            rgb: l.sample(),
+        })
     }
 
     #[cfg(test)]
@@ -188,6 +308,16 @@ impl Loupe<'_> {
         let s = self.scale;
         let xy = |x, y| self.rect.min + vec2(x, y) * s;
         let dark = Color32::from_rgb(26, 30, 37);
+        if let Some(at) = self.reticle {
+            for (width, color) in [(3., Color32::BLACK), (1., Color32::WHITE)] {
+                for dir in [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)] {
+                    p.line_segment(
+                        [at + dir * 2. * s, at + dir * 8. * s],
+                        Stroke::new(width * s, color),
+                    );
+                }
+            }
+        }
         p.rect_filled(
             self.rect.translate(vec2(0., 2.) * s).expand(s),
             10. * s,
@@ -216,6 +346,16 @@ impl Loupe<'_> {
             }
         }
         p.add(Shape::mesh(mesh));
+        // 网格线落在格子边界上；中心的原色不被准星和网格覆盖。
+        let grid = Stroke::new((0.6 * s).max(1.), Color32::from_black_alpha(38));
+        for i in 1..COLS {
+            let x = 8. + i as f32 * CELL;
+            p.line_segment([xy(x, 8.), xy(x, 96.)], grid);
+        }
+        for j in 1..ROWS {
+            let y = 8. + j as f32 * CELL;
+            p.line_segment([xy(8., y), xy(160., y)], grid);
+        }
         let center = xy(WIDTH / 2., 52.);
         let cell = Rect::from_center_size(center, vec2(CELL, CELL) * s);
         for (width, color) in [(3., Color32::BLACK), (1., Color32::WHITE)] {
@@ -231,7 +371,7 @@ impl Loupe<'_> {
         p.text(
             xy(10., 109.),
             Align2::LEFT_CENTER,
-            format!("X {x}   Y {y}"),
+            format!("({x}, {y})"),
             mono.clone(),
             muted,
         );
@@ -246,27 +386,22 @@ impl Loupe<'_> {
         p.text(
             xy(31., 130.),
             Align2::LEFT_CENTER,
-            ColorKey::Hex.format([r, g, b]),
-            FontId::monospace(14. * s),
-            Color32::WHITE,
-        );
-        p.text(
-            xy(10., 151.),
-            Align2::LEFT_CENTER,
-            ColorKey::Rgb.format([r, g, b]),
-            mono.clone(),
+            self.format.format([r, g, b]),
+            FontId::monospace(if self.format == ColorFormat::Hex {
+                14. * s
+            } else {
+                9.5 * s
+            }),
             Color32::WHITE,
         );
         if self.pickable {
-            for (y, key) in [(130., "H"), (151., "R")] {
-                let at = xy(150., y);
-                p.rect_filled(
-                    Rect::from_center_size(at, vec2(17., 16.) * s),
-                    3. * s,
-                    Color32::from_rgb(57, 65, 78),
-                );
-                p.text(at, Align2::CENTER_CENTER, key, mono.clone(), Color32::WHITE);
-            }
+            let at = xy(150., 130.);
+            p.rect_filled(
+                Rect::from_center_size(at, vec2(17., 16.) * s),
+                3. * s,
+                Color32::from_rgb(57, 65, 78),
+            );
+            p.text(at, Align2::CENTER_CENTER, "C", mono, Color32::WHITE);
         }
     }
 }
@@ -326,7 +461,7 @@ mod tests {
                 let pick = |p| {
                     Overlay::from_size(window, 1., v, &sel, Target::Png)
                         .with_loupe(&frame, p)
-                        .picked_color("h")
+                        .picked_color("c")
                 };
                 assert_eq!(
                     pick(point).as_deref(),
@@ -362,9 +497,9 @@ mod tests {
         }
         let o = at((799.9, 499.9));
         assert_eq!(o.loupe.as_ref().unwrap().center, (319, 159));
-        assert_eq!(o.picked_color("h").as_deref(), Some("#00BE7C"));
-        assert_eq!(o.picked_color("r").as_deref(), Some("rgb(0, 190, 124)"));
-        assert_eq!(o.picked_color("c"), None);
+        assert_eq!(o.picked_color("c").as_deref(), Some("#00BE7C"));
+        assert_eq!(o.picked_color("h"), None);
+        assert_eq!(o.picked_color("r"), None);
     }
 
     #[test]
@@ -380,15 +515,15 @@ mod tests {
         ];
         let view = View::new(size, size, false);
         let plain = || Overlay::from_size(size, 1., view, &s, Target::Png);
-        assert!(plain().picked_color("h").is_none());
+        assert!(plain().picked_color("c").is_none());
         let shown = plain().with_loupe(&frame, (200., 150.));
-        assert_eq!(shown.picked_color("h").as_deref(), Some("#020BFF"));
+        assert_eq!(shown.picked_color("c").as_deref(), Some("#020BFF"));
         let mut inactive = plain();
         inactive.inactive = true;
         assert!(
             inactive
                 .with_loupe(&frame, (200., 150.))
-                .picked_color("r")
+                .picked_color("c")
                 .is_none()
         );
         let at = (200., 280.);
@@ -407,7 +542,7 @@ mod tests {
         let preview =
             |x| Overlay::from_size(size, 1., view, &s, Target::Png).with_loupe(&frame, (x, 190.));
         let picker = ColorPicker::default();
-        let key = ColorKey::Hex;
+        let key = ColorKey::Copy;
         let a = preview(381.);
         assert!(picker.key(key, true, false).is_none());
         picker.presented(&a);
@@ -417,9 +552,20 @@ mod tests {
         picker.presented(&b);
         assert_eq!(picker.key(key, false, false).as_deref(), Some("#FE3737"));
         assert!(picker.key(key, false, false).is_none());
-        picker.key(ColorKey::Rgb, true, false);
+        picker.key(ColorKey::Shift, true, false);
+        picker.key(ColorKey::Shift, false, false);
+        // 切换格式但还没有提交新画面时，仍复制显示中的 HEX。
+        picker.key(key, true, false);
+        assert_eq!(picker.key(key, false, false).as_deref(), Some("#3737FE"));
+        let next = picker.preview(
+            Overlay::from_size(size, 1., view, &s, Target::Png),
+            &frame,
+            (382., 190.),
+        );
+        picker.presented(&next);
+        picker.key(key, true, false);
         assert_eq!(
-            picker.key(ColorKey::Rgb, false, false).as_deref(),
+            picker.key(key, false, false).as_deref(),
             Some("rgb(55, 55, 254)")
         );
     }
@@ -433,7 +579,7 @@ mod tests {
         let plain = || Overlay::from_size(size, 1., v, &s, Target::Png);
         let picker = ColorPicker::default();
         let shown = plain().with_loupe(&frame, (110., 180.));
-        for key in [ColorKey::Hex, ColorKey::Rgb] {
+        for key in [ColorKey::Copy, ColorKey::Shift] {
             picker.presented(&shown);
             picker.key(key, true, true);
             assert!(picker.key(key, false, false).is_none());
@@ -450,6 +596,387 @@ mod tests {
     }
 
     #[test]
+    fn shift_chords_do_not_toggle_and_annotations_keep_shortcuts() {
+        let frame = RgbaImage::from_pixel(800, 600, image::Rgba([17, 34, 51, 255]));
+        let view = View::new(frame.dimensions(), frame.dimensions(), false);
+        let picker = ColorPicker::default();
+        let mut s = Selection::default();
+        let present = |s: &Selection| {
+            let overlay = picker.preview(
+                Overlay::from_size(view.image, 1., view, s, Target::Png),
+                &frame,
+                (230., 180.),
+            );
+            picker.presented(&overlay);
+            overlay.loupe.is_some()
+        };
+        assert!(present(&s));
+        picker.key(ColorKey::Shift, true, false);
+        picker.key(ColorKey::Copy, true, true);
+        assert!(picker.key(ColorKey::Shift, false, false).is_none());
+        assert!(present(&s));
+        picker.key(ColorKey::Copy, true, false);
+        assert_eq!(
+            picker.key(ColorKey::Copy, false, false).as_deref(),
+            Some("#112233")
+        );
+        s.begin(view, (50., 60.));
+        s.drag(view, (560., 440.));
+        s.release();
+        assert!(!s.framing() && !present(&s));
+        s.action(Action::Tool(Tool::Arrow));
+        let old = (s.color, s.size_value());
+        for key in ["c", "w"] {
+            s.action(Action::shortcut(key, false).unwrap());
+        }
+        assert_ne!(s.color, old.0);
+        assert_ne!(s.size_value(), old.1);
+        s.begin(view, (110., 180.));
+        s.drag(view, (360., 180.));
+        assert!(!present(&s));
+        s.release();
+        s.begin(view, (230., 180.));
+        assert!(!present(&s));
+        s.release();
+        s.begin(view, (360., 180.));
+        assert!(!present(&s));
+    }
+
+    #[test]
+    fn portal_keyboard_aim_cannot_click_confirm_or_share() {
+        let size = (800, 600);
+        let frame = RgbaImage::new(size.0, size.1);
+        let v = View::new(size, size, true);
+        for (x, action) in [
+            (761., Action::Confirm),
+            (667., Action::Host(crate::HostAction::Share)),
+        ] {
+            for redraw in [false, true] {
+                let mut s = Selection::full(size);
+                s.actions = vec![crate::HostAction::Share];
+                let picker = ColorPicker::default();
+                let raw = (x, 543.);
+                let button = (x, 544.);
+                let present = |s: &Selection| {
+                    let o = picker.preview(
+                        Overlay::from_size(size, 1., v, s, Target::Png),
+                        &frame,
+                        raw,
+                    );
+                    picker.presented(&o);
+                    o.loupe.map(|lens| lens.center)
+                };
+                assert_eq!(present(&s), Some((x as u32, 543)));
+                let aimed = picker.nudge(&mut s, v, raw, (0., 1.)).unwrap();
+                let overlay = Overlay::from_size(size, 1., v, &s, Target::Png);
+                assert_eq!(overlay.hit(raw), None);
+                assert_eq!(overlay.hit(aimed), Some(action));
+                if redraw {
+                    assert_eq!(present(&s), Some((x as u32, 544)));
+                }
+                // 准星与按钮重叠，真实鼠标在按钮上方。按下和松开都只能落在画布。
+                assert_eq!(picker.button_input(&overlay, raw, true), (None, aimed));
+                assert_eq!(picker.button_input(&overlay, raw, false), (None, aimed));
+                assert_eq!(picker.canvas_point(raw), raw);
+                // 真实点击按钮仍然有效，移出后松开则不能命中原按钮。
+                assert_eq!(picker.button_input(&overlay, button, true).0, Some(action));
+                assert_eq!(picker.button_input(&overlay, button, false).0, Some(action));
+                assert_eq!(picker.button_input(&overlay, button, true).0, Some(action));
+                assert_eq!(picker.button_input(&overlay, raw, false).0, None);
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_shrink_never_snaps_a_drag_to_a_window() {
+        use crate::editor::Region;
+        let v = View::new((800, 600), (800, 600), false);
+        let window = Region {
+            x: 100,
+            y: 60,
+            width: 640,
+            height: 470,
+        };
+        for (from, to, key) in [
+            ((210., 160.), (211., 300.), "a"),
+            ((211., 300.), (210., 160.), "d"),
+            ((210., 160.), (350., 161.), "w"),
+            ((350., 161.), (210., 160.), "s"),
+            ((210., 160.), (211., 161.), "a"),
+        ] {
+            let mut s = Selection::default();
+            s.hover = Some(window);
+            s.begin(v, from);
+            s.drag(v, to);
+            let before = s.region.unwrap();
+            let picker = ColorPicker::default();
+            picker
+                .nudge(&mut s, v, to, nudge_direction(key).unwrap())
+                .unwrap();
+            let (_, end) = picker.button_input(
+                &Overlay::from_size(v.image, 1., v, &s, Target::Png),
+                to,
+                false,
+            );
+            s.drag(v, end);
+            s.release();
+            assert_eq!(s.confirmed(), Some(before), "{from:?} → {to:?} / {key}");
+        }
+    }
+
+    #[test]
+    fn keyboard_start_pixel_is_included_in_all_four_directions() {
+        let size = (800, 600);
+        let frame = RgbaImage::new(size.0, size.1);
+        let v = View::new(size, size, false);
+        for end in [(210., 140.), (440., 350.), (210., 350.), (440., 140.)] {
+            let raw = (300., 191.);
+            let picker = ColorPicker::default();
+            let mut s = Selection::default();
+            picker.presented(&picker.preview(
+                Overlay::from_size(size, 1., v, &s, Target::Png),
+                &frame,
+                raw,
+            ));
+            picker.nudge(&mut s, v, raw, (1., 0.)).unwrap();
+            let shown = picker.preview(
+                Overlay::from_size(size, 1., v, &s, Target::Png),
+                &frame,
+                raw,
+            );
+            assert_eq!(shown.loupe.as_ref().unwrap().center, (301, 191));
+            let (hit, at) = picker.button_input(&shown, raw, true);
+            assert_eq!(hit, None);
+            s.begin(v, at);
+            s.drag(v, picker.canvas_point(end));
+            s.release();
+            assert!(s.confirmed().unwrap().contains((301., 191.)), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn keyboard_hover_yields_to_mouse_and_clear_cancels_drag_offset() {
+        let size = (800, 600);
+        let v = View::new(size, size, false);
+        let frame = RgbaImage::new(size.0, size.1);
+        let mut s = Selection::default();
+        let picker = ColorPicker::default();
+        let raw = (300., 190.);
+        picker.presented(&picker.preview(
+            Overlay::from_size(size, 1., v, &s, Target::Png),
+            &frame,
+            raw,
+        ));
+        picker.nudge(&mut s, v, raw, (1., 0.)).unwrap();
+        let moved = (300., 190.25);
+        assert_eq!(picker.canvas_point(moved), moved);
+        assert_eq!(picker.canvas_point(raw), raw);
+        picker.nudge(&mut s, v, raw, (1., 0.)).unwrap();
+        picker.key(ColorKey::Copy, true, false);
+        picker.hide(&s);
+        assert_eq!(picker.canvas_point(raw), raw);
+        assert!(picker.key(ColorKey::Copy, false, false).is_none());
+        assert!(picker.nudge(&mut s, v, raw, (1., 0.)).is_none());
+
+        s.begin(v, (120., 80.));
+        s.drag(v, raw);
+        picker.nudge(&mut s, v, raw, (1., 0.)).unwrap();
+        picker.hide(&s);
+        assert_eq!(picker.canvas_point(moved), (301., 190.25));
+        picker.clear();
+        assert_eq!(picker.canvas_point(moved), moved);
+    }
+
+    #[test]
+    fn keyboard_drag_keeps_its_adjustment_on_mouse_motion() {
+        let v = View::new((800, 600), (800, 600), false);
+        for resize in [true, false] {
+            let mut s = Selection::default();
+            let picker = ColorPicker::default();
+            let raw = (500., 220.);
+            s.begin(v, (100., 100.));
+            if resize {
+                s.drag(v, (500., 400.));
+                s.release();
+                s.begin(v, raw);
+            } else {
+                s.drag(v, raw);
+            }
+            for _ in 0..3 {
+                picker.nudge(&mut s, v, raw, (1., 0.)).unwrap();
+            }
+            assert_eq!(s.region.unwrap().width, 403);
+            picker.presented(&Overlay::from_size((90, 110), 1., v, &s, Target::Png));
+            s.drag(v, picker.canvas_point((500., 221.)));
+            assert_eq!(s.region.unwrap().width, 403);
+            let end = (502., 221.);
+            let (hit, point) = picker.button_input(
+                &Overlay::from_size(v.image, 1., v, &s, Target::Png),
+                end,
+                false,
+            );
+            assert_eq!(hit, None);
+            s.drag(v, point);
+            s.release();
+            assert_eq!(s.confirmed().unwrap().width, 405);
+            assert_eq!(picker.canvas_point(end), end);
+        }
+    }
+
+    #[test]
+    fn keyboard_new_drag_steps_back_from_clipped_edge_immediately() {
+        let v = View::new((800, 600), (800, 600), false);
+        for (end, key, expected) in [
+            ((850., 230.), "a", (699, 130)),
+            ((-50., 230.), "d", (99, 130)),
+            ((230., 630.), "w", (130, 499)),
+            ((230., -30.), "s", (130, 99)),
+        ] {
+            let mut s = Selection::default();
+            s.begin(v, (100., 100.));
+            s.drag(v, end);
+            let picker = ColorPicker::default();
+            picker
+                .nudge(&mut s, v, end, nudge_direction(key).unwrap())
+                .unwrap();
+            let r = s.region.unwrap();
+            assert_eq!((r.width, r.height), expected);
+        }
+    }
+
+    #[test]
+    fn keyboard_aim_is_in_image_pixels_and_applies_to_both_mouse_endpoints() {
+        let size = (800, 600);
+        let frame = RgbaImage::new(1600, 1200);
+        let v = View::new(size, frame.dimensions(), true);
+        let mut s = Selection::default();
+        let picker = ColorPicker::default();
+        let start = (120., 160.);
+        let preview = |sel: &Selection, raw| {
+            let o = picker.preview(
+                Overlay::from_size(size, 1., v, sel, Target::Png),
+                &frame,
+                raw,
+            );
+            picker.presented(&o);
+            o.loupe.as_ref().map(|l| l.center)
+        };
+        assert_eq!(preview(&s, start), Some((240, 320)));
+        picker.nudge(&mut s, v, start, nudge_direction("d").unwrap());
+        picker.nudge(&mut s, v, start, nudge_direction("w").unwrap());
+        assert_eq!(preview(&s, start), Some((241, 319)));
+        s.begin(v, picker.canvas_point(start));
+        let end = (310., 280.);
+        s.drag(v, picker.canvas_point(end));
+        assert_eq!(preview(&s, end), Some((619, 559)));
+        picker.nudge(&mut s, v, end, nudge_direction("a").unwrap());
+        picker.nudge(&mut s, v, end, nudge_direction("s").unwrap());
+        assert_eq!(preview(&s, end), Some((618, 560)));
+        s.drag(v, picker.canvas_point(end));
+        s.release();
+        assert_eq!(
+            s.confirmed().unwrap(),
+            crate::editor::Region {
+                x: 241,
+                y: 319,
+                width: 378,
+                height: 242
+            }
+        );
+        assert_eq!(preview(&s, end), None);
+        assert_eq!(picker.canvas_point(end), end);
+        assert!(picker.nudge(&mut s, v, end, (1., 0.)).is_none());
+    }
+
+    #[test]
+    fn fractional_keyboard_start_matches_the_pixel_displayed() {
+        let frame = RgbaImage::new(1024, 768);
+        let size = (1100, 740);
+        let view = View::new(size, frame.dimensions(), true);
+        let mut sel = Selection::default();
+        let raw = view.project(127, 384);
+        let picker = ColorPicker::default();
+        let overlay = || Overlay::from_size(size, 1., view, &sel, Target::Png);
+        picker.presented(&picker.preview(overlay(), &frame, raw));
+        let at = picker.nudge(&mut sel, view, raw, (1., 0.)).unwrap();
+        let shown = picker.preview(
+            Overlay::from_size(size, 1., view, &sel, Target::Png),
+            &frame,
+            raw,
+        );
+        let expected = shown.loupe.as_ref().unwrap().center;
+        assert_eq!(expected, (128, 384));
+        sel.begin(view, at);
+        sel.drag(view, view.project(500, 600));
+        sel.release();
+        let r = sel.confirmed().unwrap();
+        assert_eq!((r.x, r.y), expected);
+    }
+
+    #[test]
+    fn keyboard_moves_a_resize_handle_one_pixel_even_if_pressed_off_center() {
+        let size = (800, 600);
+        let view = View::new(size, size, false);
+        let mut s = Selection::default();
+        s.begin(view, (60., 60.));
+        s.drag(view, (798., 400.));
+        s.release();
+        let raw = (794., 230.);
+        s.begin(view, raw);
+        let picker = ColorPicker::default();
+        let right = |s: &Selection| {
+            let r = s.region.unwrap();
+            r.x + r.width
+        };
+        for expected in [799, 800, 800, 800] {
+            picker.nudge(&mut s, view, raw, (1., 0.));
+            assert_eq!(right(&s), expected);
+        }
+        picker.nudge(&mut s, view, raw, (-1., 0.));
+        assert_eq!(right(&s), 799);
+        let frame = RgbaImage::new(size.0, size.1);
+        let overlay = picker.preview(
+            Overlay::from_size(size, 1., view, &s, Target::Png),
+            &frame,
+            raw,
+        );
+        let lens = overlay.loupe.as_ref().unwrap();
+        assert_eq!(lens.center, (798, 230));
+        assert_eq!(lens.reticle, Some(pos2(798.5, 230.5)));
+        s.drag(view, picker.canvas_point(raw));
+        s.release();
+        assert_eq!(right(&s), 799);
+    }
+
+    #[test]
+    fn edges_and_handles_preview_last_included_pixel_without_copying() {
+        let size = (800, 600);
+        let frame = RgbaImage::new(800, 600);
+        let v = View::new(size, size, false);
+        for (start, end, expected) in [
+            ((496., 398.), (536., 418.), (539, 419)),
+            ((500., 180.), (553., 180.), (552, 180)),
+            ((180., 100.), (180., 82.), (180, 82)),
+            ((100., 400.), (80., 610.), (80, 599)),
+        ] {
+            let mut s = Selection::default();
+            s.begin(v, (100., 100.));
+            s.drag(v, (500., 400.));
+            s.release();
+            assert!(!s.framing());
+            assert!(s.begin(v, start));
+            s.drag(v, end);
+            let o = Overlay::from_size(size, 1., v, &s, Target::Png).with_loupe(&frame, end);
+            assert_eq!(o.loupe.as_ref().unwrap().center, expected);
+            assert!(o.pickable_sample().is_none());
+            s.release();
+            assert!(!s.framing());
+            s.begin(v, (260., 220.));
+            assert!(!s.framing());
+        }
+    }
+
+    #[test]
     fn drag_shows_loupe_but_only_hover_can_pick() {
         let size = (800, 600);
         let frame = RgbaImage::new(size.0, size.1);
@@ -458,7 +985,7 @@ mod tests {
         let state = |sel: &Selection| {
             let o =
                 Overlay::from_size(size, 1., v, sel, Target::Png).with_loupe(&frame, (220., 190.));
-            (o.loupe.is_some(), o.picked_color("h").is_some())
+            (o.loupe.is_some(), o.picked_color("c").is_some())
         };
         assert_eq!(state(&s), (true, true));
         s.begin(v, (25., 25.));

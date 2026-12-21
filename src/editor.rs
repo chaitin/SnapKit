@@ -89,7 +89,16 @@ impl View {
     pub fn pixel(self, (x, y): Point) -> Option<Point> {
         let u = (x - self.origin.0) * f64::from(self.image.0) / self.extent.0;
         let v = (y - self.origin.1) * f64::from(self.image.1) / self.extent.1;
-        (u.is_finite() && v.is_finite()).then_some((u, v))
+        // 投影再反算可能将 128 变成 127.99999999999999。框选和放大镜要使用同一像素边界。
+        let snap = |v: f64| {
+            let nearest = v.round();
+            if (v - nearest).abs() < 1e-7 {
+                nearest
+            } else {
+                v
+            }
+        };
+        (u.is_finite() && v.is_finite()).then(|| (snap(u), snap(v)))
     }
 
     pub fn project_point(self, (x, y): Point) -> Point {
@@ -358,15 +367,90 @@ impl Selection {
     pub fn editing_text(&self) -> bool {
         self.draft.as_ref().is_some_and(|m| m.tool == Tool::Text)
     }
-    // 只在框选前和新建选区的过程中放大。Portal 的初始全选仍可重新框选。
+    // 调整选区边界时重新放大，移动整块选区或编辑标注时不显示。
     pub fn framing(&self) -> bool {
-        !self.long_image
-            && (matches!(self.gesture, Some(Gesture::New(..)))
-                || (!self.dragging()
-                    && (self.region.is_none()
-                        || (self.portal_full
-                            && self.tool == Tool::Select
-                            && self.marks.is_empty()))))
+        if self.long_image || self.editing_text() {
+            return false;
+        }
+        match self.gesture {
+            Some(Gesture::New(..)) => true,
+            Some(Gesture::Adjust(_, _, i, j)) => (i, j) != (0, 0),
+            None => {
+                self.region.is_none()
+                    || (self.portal_full && self.tool == Tool::Select && self.marks.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    // 手柄有点击热区，指针和真正的边线可能相距几个像素。右、下边线本身不在裁剪范围内。
+    pub fn framing_pixel(&self, point: Point) -> Point {
+        let Some(r) = self.region else { return point };
+        let (i, j) = match self.gesture {
+            Some(Gesture::Adjust(_, _, i, j)) => (i, j),
+            Some(Gesture::New(..)) => (0, 0),
+            _ => return point,
+        };
+        let axis = |value: f64, origin: u32, len: u32, edge: i8| {
+            let (min, max) = (origin as f64, (origin + len - 1) as f64);
+            match edge {
+                -1 => min,
+                1 => max,
+                _ => value.clamp(min, max),
+            }
+        };
+        (
+            axis(point.0, r.x, r.width, i),
+            axis(point.1, r.y, r.height, j),
+        )
+    }
+
+    pub fn nudge_point(&self, at: Point, delta: Point, size: Size) -> Point {
+        if !self.dragging() {
+            // 微调选中的是像素而非网格线。起点放在像素中心，反向框选也能包含它。
+            let center =
+                |v: f64, by: f64, len: u32| (v.floor() + by).clamp(0., f64::from(len - 1)) + 0.5;
+            return (center(at.0, delta.0, size.0), center(at.1, delta.1, size.1));
+        }
+        let axis = |v: f64, by: f64, len: u32| {
+            if by == 0. {
+                v
+            } else {
+                (v + by).clamp(0., f64::from(len))
+            }
+        };
+        let mut next = (axis(at.0, delta.0, size.0), axis(at.1, delta.1, size.1));
+        let Some(r) = self.region else { return next };
+        if let Some(Gesture::New(start, _)) = self.gesture {
+            // 从裁剪后的活动边步进，复用手柄的最小一像素限制，不移动另一条边。
+            let i = if at.0 < start.0 { -1 } else { 1 };
+            let j = if at.1 < start.1 { -1 } else { 1 };
+            let adjusted = r.adjusted(delta, (i, j), size);
+            if delta.0 != 0. {
+                next.0 = f64::from(if i < 0 {
+                    adjusted.x
+                } else {
+                    adjusted.x + adjusted.width
+                });
+            }
+            if delta.1 != 0. {
+                next.1 = f64::from(if j < 0 {
+                    adjusted.y
+                } else {
+                    adjusted.y + adjusted.height
+                });
+            }
+        } else if let Some(Gesture::Adjust(start, original, i, j)) = self.gesture {
+            // 用实际边线做步进，再还原按下手柄时的偏移；抵边后反向按一次就能移回。
+            let adjusted = r.adjusted(delta, (i, j), size);
+            if i != 0 {
+                next.0 = start.0 + f64::from(i) * (adjusted.width as f64 - original.width as f64);
+            }
+            if j != 0 {
+                next.1 = start.1 + f64::from(j) * (adjusted.height as f64 - original.height as f64);
+            }
+        }
+        next
     }
     // 仅根据本次接入能力决定布局。编辑、撤销等临时状态不让按钮跳位。
     pub fn visible(&self, action: Action) -> bool {
@@ -551,7 +635,8 @@ impl Selection {
         }
         let radius = 7. * scale;
         // 小选区的热区可能重叠，优先选距鼠标最近的手柄。
-        self.region?
+        let r = self.region?;
+        let handle = r
             .handles()
             .filter_map(|(i, j, h)| {
                 let (x, y) = view.project_point(h);
@@ -559,7 +644,28 @@ impl Selection {
                 (dx.abs() <= radius && dy.abs() <= radius).then_some((dx * dx + dy * dy, (i, j)))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, edge)| edge)
+            .map(|(_, edge)| edge);
+        if handle.is_some() {
+            return handle;
+        }
+        // 非手柄位置也可以拖绿框。紧贴边框的已有标注仍可直接点中。
+        let (left, top) = view.project(r.x, r.y);
+        let (right, bottom) = view.project(r.x + r.width, r.y + r.height);
+        let near = 3. * scale;
+        let edge = if (top..=bottom).contains(&p.1)
+            && (p.0 - left).abs().min((p.0 - right).abs()) <= near
+        {
+            (if p.0 < (left + right) / 2. { -1 } else { 1 }, 0)
+        } else if (left..=right).contains(&p.0)
+            && (p.1 - top).abs().min((p.1 - bottom).abs()) <= near
+        {
+            (0, if p.1 < (top + bottom) / 2. { -1 } else { 1 })
+        } else {
+            return None;
+        };
+        self.object_at(view, view.pixel(p)?, scale)
+            .is_none()
+            .then_some(edge)
     }
     pub fn cursor(&self, view: View, p: Point, scale: f64, hit: Option<Action>) -> CursorIcon {
         let edge = match &self.gesture {
@@ -726,8 +832,14 @@ impl Selection {
         let Some(mut b) = view.pixel(p) else {
             return;
         };
-        match &self.gesture {
-            Some(Gesture::New(a, _)) => self.region = Region::between(*a, b, view.image),
+        match &mut self.gesture {
+            Some(Gesture::New(a, snap)) => {
+                // 松手时后端也会送一次 drag。只有从未离开起点的单击才可吸附。
+                if b != *a {
+                    *snap = None;
+                }
+                self.region = Region::between(*a, b, view.image);
+            }
             Some(Gesture::Adjust(a, r, i, j)) => {
                 self.region = Some(r.adjusted((b.0 - a.0, b.1 - a.1), (*i, *j), view.image))
             }
@@ -1051,6 +1163,28 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_manual_drag_is_not_a_window_click() {
+        let v = View::new((800, 600), (800, 600), false);
+        let window = Region {
+            x: 100,
+            y: 60,
+            width: 640,
+            height: 470,
+        };
+        for end in [(210., 300.), (210., 160.), (520., 160.)] {
+            let mut s = Selection {
+                hover: Some(window),
+                ..Default::default()
+            };
+            s.begin(v, (210., 160.));
+            s.drag(v, (420., 300.));
+            s.drag(v, end);
+            s.release();
+            assert_eq!(s.confirmed(), None);
+        }
+    }
+
+    #[test]
     fn hover_click_snaps_but_drag_uses_pointer() {
         let view = View::new((500, 400), (500, 400), false);
         let r = Region {
@@ -1064,6 +1198,7 @@ mod tests {
             ..Default::default()
         };
         s.begin(view, (30., 20.));
+        s.drag(view, (30., 20.));
         s.release();
         assert_eq!(s.region, Some(r));
         s = Selection {

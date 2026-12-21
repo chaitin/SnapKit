@@ -7,7 +7,7 @@ type CommonOptions = {
   actions?: CaptureActions
   features?: CaptureFeatures
   tooltips?: boolean
-  /** 默认开启，传 false 仅关闭本次放大镜与取色。框选前，H / R 分别复制 HEX / RGB 文字并结束本次请求。 */
+  /** 默认开启。WASD 微调准星；框选前单按 Shift 切换 HEX/RGB，C 复制并结束。false 仅关闭本次放大镜与取色。 */
   magnifier?: boolean
   locale?: 'zh-CN' | 'en-US'
 }

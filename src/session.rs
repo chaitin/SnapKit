@@ -35,7 +35,12 @@ fn pick_on_key(
     modifiers: ModifiersState,
     mut pending: impl Iterator<Item = Option<NamedKey>>,
 ) -> Option<String> {
-    let blocked = !modifiers.is_empty() || pending.any(|key| key.is_some());
+    let allowed = if key == crate::render::ColorKey::Shift {
+        ModifiersState::SHIFT
+    } else {
+        ModifiersState::empty()
+    };
+    let blocked = !allowed.contains(modifiers) || pending.any(|key| key.is_some());
     picker.key(key, state.is_pressed(), blocked)
 }
 
@@ -221,7 +226,7 @@ impl Screen {
     }
 
     fn leave(&mut self, magnifier: bool) {
-        self.picker.clear();
+        self.picker.hide(&self.selection);
         let was_inside = self.pointer.take().is_some();
         let hovered = self.selection.hover.take().is_some();
         if self.selection.toolbar_hover.take().is_some()
@@ -264,7 +269,7 @@ impl Screen {
             && self.selection.region.is_none()
             && !self.selection.dragging();
         if magnifier && let (Some(p), Some((frame, _))) = (self.pointer, &self.frame) {
-            overlay = overlay.with_loupe(frame, p);
+            overlay = self.picker.preview(overlay, frame, p);
         }
         Ok(overlay)
     }
@@ -590,7 +595,7 @@ impl Session {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn picker_screen(&self) -> Option<&Screen> {
+    fn picker_screen(&self) -> Option<usize> {
         // 键盘焦点与光标可能不在同一屏。Portal 只有一个视图，不查询 X11 指针。
         let i = if self.screens.len() == 1 {
             0
@@ -601,6 +606,7 @@ impl Session {
         self.screens
             .get(i)
             .filter(|s| s.pointer.is_some() && s.view().is_some())
+            .map(|_| i)
     }
 
     fn handle(&mut self, el: &ActiveEventLoop, i: usize, event: WindowEvent) -> Result<()> {
@@ -612,7 +618,9 @@ impl Session {
                 WindowEvent::KeyboardInput { event, .. } => {
                     event.state.is_pressed() && !event.repeat
                 }
-                WindowEvent::ModifiersChanged(m) => !m.state().is_empty(),
+                WindowEvent::ModifiersChanged(m) => {
+                    !m.state().is_empty() && m.state() != ModifiersState::SHIFT
+                }
                 WindowEvent::Focused(false)
                 | WindowEvent::MouseInput {
                     state: ElementState::Pressed,
@@ -631,31 +639,62 @@ impl Session {
                 ..
             } = &event
                 && !event.repeat
-                && let Key::Character(text) = &event.logical_key
-                && let Some(key) = crate::render::ColorKey::parse(text)
             {
-                if !self
-                    .screens
-                    .iter()
-                    .any(|s| s.selection.dragging() || s.button_down.is_some())
-                    && let Some(screen) = self.picker_screen()
-                    && let Some(color) = pick_on_key(
-                        &screen.picker,
-                        key,
-                        event.state,
-                        self.screens[i].modifiers,
-                        self.screens.iter().map(|s| s.pending_key),
-                    )
-                {
-                    self.check_owner()?;
-                    self.check_layout(el)?;
-                    if let Some(Owner::Embedded(job)) = self.close_session(el) {
-                        job.complete_color(|| {
-                            crate::output::copy_color(color, &mut self.clipboard)
-                        });
+                let text = match &event.logical_key {
+                    Key::Named(NamedKey::Shift) => "shift",
+                    Key::Character(text) => text.as_str(),
+                    _ => "",
+                };
+                if let Some(key) = crate::render::ColorKey::parse(text) {
+                    if !self
+                        .screens
+                        .iter()
+                        .any(|s| s.selection.dragging() || s.button_down.is_some())
+                        && let Some(slot) = self.picker_screen()
+                    {
+                        let screen = &self.screens[slot];
+                        let color = pick_on_key(
+                            &screen.picker,
+                            key,
+                            event.state,
+                            self.screens[i].modifiers,
+                            self.screens.iter().map(|s| s.pending_key),
+                        );
+                        if let Some(color) = color {
+                            self.check_owner()?;
+                            self.check_layout(el)?;
+                            if let Some(Owner::Embedded(job)) = self.close_session(el) {
+                                job.complete_color(|| {
+                                    crate::output::copy_color(color, &mut self.clipboard)
+                                });
+                            }
+                        } else if key == crate::render::ColorKey::Shift && !event.state.is_pressed()
+                        {
+                            screen.window.request_redraw();
+                        }
                     }
+                    return Ok(());
                 }
-                return Ok(());
+                if let Some(delta) = crate::render::nudge_direction(text) {
+                    if event.state.is_pressed()
+                        && self.screens[i].modifiers.is_empty()
+                        && self
+                            .screens
+                            .iter()
+                            .all(|s| s.pending_key.is_none() && s.button_down.is_none())
+                        && let Some(slot) = self.picker_screen()
+                    {
+                        let screen = &mut self.screens[slot];
+                        if let (Some(view), Some(raw)) = (screen.view(), screen.pointer)
+                            && let Some(at) =
+                                screen.picker.nudge(&mut screen.selection, view, raw, delta)
+                        {
+                            screen.hover(view, at);
+                            screen.window.request_redraw();
+                        }
+                    }
+                    return Ok(());
+                }
             }
         }
         #[cfg(not(windows))]
@@ -710,6 +749,7 @@ impl Session {
                 self.had_focus |= focused;
                 self.lost_focus = (self.had_focus && !focused).then(Instant::now);
                 if !focused {
+                    screen.picker.clear();
                     screen.pending_key = None;
                     screen.button_down = None;
                     screen.selection.finish_slider();
@@ -866,13 +906,14 @@ impl Session {
                 }
                 screen.pointer = Some(point);
                 if let Some(view) = screen.view() {
+                    let canvas = screen.picker.canvas_point(point);
                     if screen.button_down == Some(Action::SizeSlider) {
                         screen.slide(view, point, self.target, false);
                     } else if screen.selection.dragging() {
-                        screen.selection.drag(view, point);
+                        screen.selection.drag(view, canvas);
                         screen.window.request_redraw();
                     } else {
-                        screen.hover(view, point);
+                        screen.hover(view, canvas);
                         let overlay =
                             Overlay::new(&screen.window, view, &screen.selection, self.target);
                         let hit = overlay.hover(point);
@@ -910,9 +951,14 @@ impl Session {
                     let display = self.displays.get(i)?;
                     platform::cursor().map(|p| display.local(p))
                 });
-                let on_button = point.and_then(|p| {
-                    Overlay::new(&screen.window, view, &screen.selection, self.target).hit(p)
+                let input = point.map(|raw| {
+                    let overlay =
+                        Overlay::new(&screen.window, view, &screen.selection, self.target);
+                    screen
+                        .picker
+                        .button_input(&overlay, raw, state.is_pressed())
                 });
+                let on_button = input.and_then(|(hit, _)| hit);
                 if state.is_pressed() {
                     screen.pending_key = None;
                     screen.button_down = on_button;
@@ -922,12 +968,8 @@ impl Session {
                         screen.slide(view, p, self.target, false);
                         return Ok(());
                     }
-                    if let Some(p) = point {
+                    if let Some((None, p)) = input {
                         screen.hover(view, p);
-                    }
-                    if on_button.is_none()
-                        && let Some(p) = point
-                    {
                         let scale = screen.window.scale_factor();
                         let started = if screen.modifiers.alt_key() {
                             screen.selection.press_new(view, p, scale)
@@ -945,6 +987,7 @@ impl Session {
                         for (other, s) in self.screens.iter_mut().enumerate() {
                             if other != i {
                                 s.selection.reset();
+                                s.picker.clear();
                                 s.button_down = None;
                                 s.sync_ime();
                                 s.window.request_redraw();
@@ -980,8 +1023,10 @@ impl Session {
                         screen.window.request_redraw();
                     }
                 } else {
-                    if let Some(p) = point {
-                        screen.selection.drag(view, p);
+                    if let Some((_, canvas)) = input {
+                        screen.selection.drag(view, canvas);
+                    } else {
+                        screen.picker.clear();
                     }
                     screen.selection.release();
                     if let Some(p) = point {
@@ -1039,7 +1084,7 @@ impl ApplicationHandler<Message> for Session {
                 for (screen, regions) in self.screens.iter_mut().zip(windows) {
                     screen.candidates = regions;
                     if let (Some(view), Some(p)) = (screen.view(), screen.pointer) {
-                        screen.hover(view, p);
+                        screen.hover(view, screen.picker.canvas_point(p));
                     }
                 }
                 Ok(())
@@ -1246,7 +1291,75 @@ mod tests {
         )
         .with_loupe(&frame, (200., 150.));
         picker.presented(&preview);
-        for key in [ColorKey::Hex, ColorKey::Rgb] {
+        let idle = [None, None];
+        for modifiers in [
+            ModifiersState::CONTROL,
+            ModifiersState::SUPER,
+            ModifiersState::ALT,
+            ModifiersState::SHIFT,
+        ] {
+            pick_on_key(
+                &picker,
+                ColorKey::Copy,
+                ElementState::Pressed,
+                modifiers,
+                idle.into_iter(),
+            );
+            assert!(
+                pick_on_key(
+                    &picker,
+                    ColorKey::Copy,
+                    ElementState::Released,
+                    ModifiersState::empty(),
+                    idle.into_iter()
+                )
+                .is_none()
+            );
+        }
+        pick_on_key(
+            &picker,
+            ColorKey::Shift,
+            ElementState::Pressed,
+            ModifiersState::SHIFT,
+            idle.into_iter(),
+        );
+        pick_on_key(
+            &picker,
+            ColorKey::Shift,
+            ElementState::Released,
+            ModifiersState::empty(),
+            idle.into_iter(),
+        );
+        picker.presented(&picker.preview(
+            Overlay::from_size(
+                size,
+                1.,
+                View::new(size, size, false),
+                &selection,
+                Target::Png,
+            ),
+            &frame,
+            (200., 150.),
+        ));
+        pick_on_key(
+            &picker,
+            ColorKey::Copy,
+            ElementState::Pressed,
+            ModifiersState::empty(),
+            idle.into_iter(),
+        );
+        assert_eq!(
+            pick_on_key(
+                &picker,
+                ColorKey::Copy,
+                ElementState::Released,
+                ModifiersState::empty(),
+                idle.into_iter()
+            )
+            .as_deref(),
+            Some("rgb(0, 190, 124)")
+        );
+        for key in [ColorKey::Copy, ColorKey::Shift] {
             let send = |state, pending: [Option<NamedKey>; 2]| {
                 pick_on_key(
                     &picker,
@@ -1256,10 +1369,9 @@ mod tests {
                     pending.into_iter(),
                 )
             };
-            let idle = [None, None];
             for stop in [NamedKey::Escape, NamedKey::Enter] {
                 for pending in [[Some(stop), None], [None, Some(stop)]] {
-                    // 先按取消或确认，再快速按下并松开 H / R。
+                    // 先按取消或确认，再快速按下并松开取色键。
                     assert!(send(ElementState::Pressed, pending).is_none());
                     assert!(send(ElementState::Released, pending).is_none());
                     // 先按取色，再按 Esc / Enter，不能晚交付。
@@ -1269,7 +1381,10 @@ mod tests {
                 }
             }
             assert!(send(ElementState::Pressed, idle).is_none());
-            assert!(send(ElementState::Released, idle).is_some());
+            assert_eq!(
+                send(ElementState::Released, idle).is_some(),
+                key == ColorKey::Copy
+            );
         }
     }
 }

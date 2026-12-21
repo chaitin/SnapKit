@@ -456,8 +456,11 @@ fn magnifier_pixels() {
     let texture = Renderer::upload_to(&gpu, &frame).unwrap();
     let picker = ColorPicker::default();
     let rendered = |s: &Selection, x| {
-        let overlay =
-            Overlay::from_size(size, 2., view, s, Target::Png).with_loupe(&frame, (x, 170.));
+        let overlay = picker.preview(
+            Overlay::from_size(size, 2., view, s, Target::Png),
+            &frame,
+            (x, 170.),
+        );
         let image = render_image(&ctx, &gpu, size, |p| overlay.paint(p, texture)).unwrap();
         picker.presented(&overlay);
         image
@@ -471,17 +474,21 @@ fn magnifier_pixels() {
     assert_eq!(preview.get_pixel(x + 5, y - 16), frame.get_pixel(399, 169));
     assert_ne!(preview.get_pixel(399, 170), frame.get_pixel(399, 170));
     preview.save("target/magnifier-preview.png").unwrap();
-    // 在绿、灰边界按下 H，松开前提交另一帧，仍应复制按下时的绿色。
-    assert!(picker.key(ColorKey::Hex, true, false).is_none());
+    // 在绿、灰边界按下 C，松开前提交另一帧，仍应复制按下时的绿色。
+    assert!(picker.key(ColorKey::Copy, true, false).is_none());
     let next = rendered(&sel, 400.);
     assert_eq!(next.get_pixel(x + 1, y), frame.get_pixel(400, 170));
     assert_eq!(
-        picker.key(ColorKey::Hex, false, false).as_deref(),
+        picker.key(ColorKey::Copy, false, false).as_deref(),
         Some("#00BE7C")
     );
-    assert!(picker.key(ColorKey::Rgb, true, false).is_none());
+    picker.key(ColorKey::Shift, true, false);
+    picker.key(ColorKey::Shift, false, false);
+    let rgb = rendered(&sel, 400.);
+    rgb.save("target/magnifier-rgb-preview.png").unwrap();
+    assert!(picker.key(ColorKey::Copy, true, false).is_none());
     assert_eq!(
-        picker.key(ColorKey::Rgb, false, false).as_deref(),
+        picker.key(ColorKey::Copy, false, false).as_deref(),
         Some("rgb(235, 240, 244)")
     );
     sel.begin(view, (780., 440.));
@@ -490,15 +497,40 @@ fn magnifier_pixels() {
         rendered(&sel, 399.).get_pixel(x, y),
         frame.get_pixel(399, 170)
     );
-    assert!(picker.key(ColorKey::Hex, true, false).is_none());
-    assert!(picker.key(ColorKey::Hex, false, false).is_none());
+    assert!(picker.key(ColorKey::Copy, true, false).is_none());
+    assert!(picker.key(ColorKey::Copy, false, false).is_none());
     sel.release();
     let region = sel.confirmed().unwrap();
     let plain = Overlay::from_size(size, 2., view, &sel, Target::Png);
     let no_lens = render_image(&ctx, &gpu, size, |p| plain.paint(p, texture)).unwrap();
     assert_eq!(rendered(&sel, 399.), no_lens);
     let result = compose(&ctx, &gpu, texture, size, &sel, region).unwrap();
-    assert_eq!(result, region.crop(frame));
+    assert_eq!(result, region.crop(frame.clone()));
+
+    // 绿框从 x=360 拖到 x=400；准星应为框内最后一列 x=399，而非灰色的 x=400。
+    let mut crop = Selection::default();
+    crop.begin(view, (80., 170.));
+    crop.drag(view, (360., 260.));
+    crop.release();
+    crop.begin(view, (360., 215.));
+    crop.drag(view, (400., 215.));
+    let overlay = picker.preview(
+        Overlay::from_size(size, 2., view, &crop, Target::Png),
+        &frame,
+        (400., 215.),
+    );
+    let resize = render_image(&ctx, &gpu, size, |p| overlay.paint(p, texture)).unwrap();
+    picker.presented(&overlay);
+    assert_eq!(
+        resize.get_pixel(400 + 36 + 168, 215 + 36 + 104),
+        frame.get_pixel(399, 215)
+    );
+    assert!(picker.key(ColorKey::Copy, true, false).is_none());
+    assert!(picker.key(ColorKey::Copy, false, false).is_none());
+    resize.save("target/magnifier-resize-preview.png").unwrap();
+    crop.release();
+    assert_eq!(crop.confirmed().unwrap().width, 320);
+    assert!(!crop.framing());
 }
 
 #[test]
