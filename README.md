@@ -18,11 +18,11 @@ SnapKit 让桌面应用在自己的进程内完成截图、选区、标注和导
 从 GitHub Releases 下载对应版本的 npm 包（未发布到 npm 公共仓库）。确认该版本已发布后，在消费项目目录运行：
 
 ~~~sh
-gh release download v0.4.0 -R chaitin/SnapKit -p 'chaitin-snapkit-0.4.0.tgz'
-npm install ./chaitin-snapkit-0.4.0.tgz
+gh release download v0.4.1 -R chaitin/SnapKit -p 'chaitin-snapkit-0.4.1.tgz'
+npm install ./chaitin-snapkit-0.4.1.tgz
 ~~~
 
-使用 pnpm 时把第二条换成 `pnpm add ./chaitin-snapkit-0.4.0.tgz`。不要直接安装 Git 仓库根目录：原生模块由发布流程编译，源码中不包含 `.node` 文件。也可从仓库的 Releases 页面手动下载。
+使用 pnpm 时把第二条换成 `pnpm add ./chaitin-snapkit-0.4.1.tgz`。不要直接安装 Git 仓库根目录：原生模块由发布流程编译，源码中不包含 `.node` 文件。也可从仓库的 Releases 页面手动下载。
 
 ~~~ts
 import { app } from 'electron'
@@ -43,12 +43,12 @@ export async function takeScreenshot() {
 
 ~~~toml
 [dependencies]
-snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.4.0" }
+snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.4.1" }
 ~~~
 
 本地开发也可使用 `snapkit = { path = "../snapkit" }` 引用源码。
 
-若使用交付的 .crate，请先按 gzip tar 解压，path 指向解压后的 snapkit-0.4.0 目录。未发布到 crates.io。下面是没有现成 GUI 事件循环的阻塞示例。
+若使用交付的 .crate，请先按 gzip tar 解压，path 指向解压后的 snapkit-0.4.1 目录。未发布到 crates.io。下面是没有现成 GUI 事件循环的阻塞示例。
 
 ~~~rust
 use snapkit::{SnapKit, Output, Capture, Error};
@@ -83,7 +83,7 @@ fn main() -> snapkit::Result<()> {
 - macOS 使用 AppKit 原生面板和 Metal 图层，不替换宿主应用代理。宿主需拥有自己的屏幕录制权限并在分发时签名。Windows 和 Linux 使用本进程内的 winit UI 线程；已创建另一个 winit 事件循环的宿主需先验证兼容性。Windows 宿主应开启每显示器 DPI 感知。Linux 需图形会话、图形驱动及对应动态库；X11 / Wayland 分别使用 XCap 和交互式 Portal。没有桌面会话时初始化可失败。
 - 按住左键拖选，点击可信窗口候选可吸附。选区工具下可拖动选区或八个手柄调整。浮动工具栏跟随选区。1 到 8：选区、矩形、椭圆、箭头、画笔、文字、马赛克、橡皮。
 - 框选说明和工具提示默认关闭。Rust 可按次传入 `kit.start_with_options(output, &[], snapkit::UiOptions { tooltips: true, locale: snapkit::Locale::EnUs })`，语言可选 `ZhCn` 或 `EnUs`；Node / Electron 用 `capture({ tooltips: true, locale: 'en-US' })`。
-- 像素放大镜（开发版 SDK 默认开启）：在框选前、拖选和拖动绿色边框或手柄时显示。用 WASD 逐像素微调准星；框选前单按 Shift 切换 HEX / RGB，按 C 复制显示的颜色并结束请求（Rust 返回 `Capture::Handled`，JS 返回 `null`）。框选后 C / W 恢复标注快捷键。如需关闭，Node / Electron 用 `capture({ magnifier: false })`，Rust 用 `kit.with_magnifier(false).start(Output::Png)?`。详见[使用说明](packages/snapkit/README.md#像素放大镜与取色)。
+- 像素放大镜（v0.4.1 起 SDK 默认开启）：在框选前、拖选和拖动绿色边框或手柄时显示。用 WASD 逐像素微调准星；框选前单按 Shift 切换 HEX / RGB，按 C 复制显示的颜色并结束请求（Rust 返回 `Capture::Handled`，JS 返回 `null`）。框选后 C / W 恢复标注快捷键。如需关闭，Node / Electron 用 `capture({ magnifier: false })`，Rust 用 `kit.with_magnifier(false).start(Output::Png)?`。详见[使用说明](packages/snapkit/README.md#像素放大镜与取色)。
 - 点击或拖动属性栏滑杆调节粗细（3、5、8 三档），自动吸附到最近的刻度。矩形、椭圆可点方块切换实心填充，调节线宽恢复描边。马赛克和橡皮只显示大小滑杆。C 换颜色、W 在常用粗细间切换、Z / Y 撤销重做。编辑文字时先选词，再点击画布其他位置或按 Enter 结束当前段落。绿勾仅用于完成截图，编辑文字时不可用。Esc 先取消文字草稿，再取消截图。红叉或右键取消截图。Wayland 图片默认全选。只有确认后才返回图片。马赛克不能保证不可逆脱敏。
 - 单图最多 3200 万像素，合计最多 6400 万，单边最多 16384，受实际 GPU 限制。PNG 上限 64 MiB。工具栏、选框和手柄不会写入导出图片。
 
@@ -98,7 +98,7 @@ fn main() -> snapkit::Result<()> {
 - **本地工具**默认按平台能力显示，无需注册。只想关闭钉图时，JS 传 `features: { pin: false }`，Rust 使用 `kit.start_with_features(output, &[], ui, snapkit::LocalFeatures { pin: false, ..Default::default() })`。可选字段为 scroll、pin 和 saveAs（Rust 为 save_as）。关闭另存为按钮不影响调用方指定路径输出。
 
 - macOS 内嵌版支持另存为、钉图和双向滚动拼接（长截图需 macOS 12.3+）。框选后点长截图，在绿框内向上或向下滚动，折返时不重复追加已截内容。点绿勾交付，或点铅笔先编辑长图。钉图需宿主持续处理 AppKit 事件；独立版及其他平台暂不启用这三个本地入口。操作步骤见 [工具说明](packages/snapkit/README.md)。
-- 默认不启用 OCR、翻译和分享。Rust 通过 SnapKit::start_with_actions(output, &[HostAction::Ocr, HostAction::Translate, HostAction::Share]) 按请求声明支持项，在工作线程 wait() 匹配 Capture::Action { action, bytes }，自行消费已确认选区的 PNG。Capture::Handled 代表本地另存或钉图已成功，不再交付原目标。Electron 使用 capture({actions: {ocr, translate, share}})，各处理函数接收一个 PNG Buffer。
+- 默认不启用 OCR、翻译和分享。Rust 通过 SnapKit::start_with_actions(output, &[HostAction::Ocr, HostAction::Translate, HostAction::Share]) 按请求声明支持项，在工作线程 wait() 匹配 Capture::Action { action, bytes }，自行消费已确认选区的 PNG。Capture::Handled 代表取色、另存或钉图已成功，不再交付原目标。Electron 使用 capture({actions: {ocr, translate, share}})，各处理函数接收一个 PNG Buffer。
 
 ## 文字标注的字体
 

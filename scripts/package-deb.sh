@@ -9,7 +9,7 @@ mkdir -p "$staging/DEBIAN" "$staging/usr/bin" "$staging/usr/share/applications"
 install -m755 "$1/snapkit" "$1/snapkit-agent" "$staging/usr/bin/"
 cat >"$staging/DEBIAN/control" <<EOF
 Package: snapkit
-Version: 0.4.0
+Version: 0.4.1
 Architecture: $2
 Maintainer: SnapKit <snapkit@localhost>
 Depends: libc6 (>= 2.36), libegl1, libgbm1, libpipewire-0.3-0, libxcb1, libxcb-randr0, libxkbcommon0, libwayland-client0, libxkbcommon-x11-0, libxrandr2, libxi6, libxcursor1, libxinerama1, libx11-xcb1
@@ -25,5 +25,5 @@ Icon=applets-screenshooter
 Terminal=false
 Categories=Graphics;Utility;
 EOF
-dpkg-deb --root-owner-group --build "$staging" "$3/snapkit_0.4.0_$2.deb"
-dpkg-deb --contents "$3/snapkit_0.4.0_$2.deb"
+dpkg-deb --root-owner-group --build "$staging" "$3/snapkit_0.4.1_$2.deb"
+dpkg-deb --contents "$3/snapkit_0.4.1_$2.deb"

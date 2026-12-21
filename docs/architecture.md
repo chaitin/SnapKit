@@ -42,6 +42,7 @@ packages/snapkit → crates/snapkit-napi ─────────┤
 | --- | --- | --- |
 | 用户取消、编辑超时或有效撤销 | Cancelled | null |
 | 已完成宿主动作 / 本地动作 | Action / Handled | null，业务回调抛错则透传 |
+| 框选前按 C 复制色值成功 | Handled | null，不再输出图片或触发宿主动作 |
 | 另一个截图正在执行 | Busy | BUSY |
 | 图形环境、初始化或事件循环不可用 | Unavailable | UNAVAILABLE |
 | 取帧超时、布局变化或合成失败 | Capture | CAPTURE_FAILED |

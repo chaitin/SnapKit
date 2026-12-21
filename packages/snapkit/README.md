@@ -29,7 +29,7 @@ CommonJS：`const { snapkit } = require('@chaitin/snapkit')`。项目内有 TS �
 
 ### 像素放大镜与取色
 
-当前开发版默认开启，与 `tooltips` 相互独立。传入 `magnifier: false` 只关闭本次请求的放大镜和取色功能，不影响后续截图。**已发布的 v0.4.0 不包含此选项。** 本地联调请配套重建原生模块（绑定 API 4），不要与 API 3 的 JS 或 .node 混用。
+从 v0.4.1 起默认开启，与 `tooltips` 相互独立。传入 `magnifier: false` 只关闭本次请求的放大镜、准星微调和取色，不影响后续截图。请配套升级 JS 和原生模块（绑定 API 4），不要与 API 3 的文件混用。
 
 ~~~js
 const png = await snapkit.capture() // 默认显示放大镜
