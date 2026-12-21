@@ -79,7 +79,7 @@ jobs:
           case "$RUNNER_OS" in
             Linux)
               sudo apt-get update
-              sudo apt-get install -y --no-install-recommends ffmpeg xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1
+              sudo apt-get install -y --no-install-recommends apparmor ffmpeg xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1
               ;;
             macOS)
               if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
@@ -98,6 +98,18 @@ jobs:
         run: |
           command=(node "$RUNNER_TEMP/recording-preview/node_modules/electron/cli.js" scripts/test-recording-preview.cjs)
           if [[ "$RUNNER_OS" == Linux ]]; then
+            # Ubuntu 24.04 限制非特权用户命名空间。仅允许本次测试的 Electron 创建沙箱，
+            # 不修改全局 sysctl，也不给 npm 下载的 chrome-sandbox 设置 SUID。
+            restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+            if [[ -r "$restriction" && $(<"$restriction") == 1 ]]; then
+              electron="$RUNNER_TEMP/recording-preview/node_modules/electron/dist/electron"
+              [[ -x "$electron" && "$electron" =~ ^/[a-zA-Z0-9_./-]+$ && $(realpath -e "$electron") == "$electron" ]]
+              profile() {
+                printf 'abi <abi/4.0>,\nprofile snapkit-electron-preview "%s" flags=(unconfined) { userns, }\n' "$electron"
+              }
+              profile | sudo apparmor_parser --skip-cache --add
+              trap 'profile | sudo apparmor_parser --skip-cache --remove' EXIT
+            fi
             xvfb-run -a "${command[@]}"
           else
             "${command[@]}"
