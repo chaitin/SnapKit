@@ -1,6 +1,6 @@
 # SnapKit · 可嵌入的截图、标注与录屏 SDK
 
-SnapKit 让桌面应用在自己的进程内完成截图、选区、标注和导出。Rust 直接引用根 crate，Electron / Node.js 通过 `@chaitin/snapkit` 加载同一套 Rust 实现。默认不启动独立服务、CLI 或网页。宿主控制触发方式、权限和结果去向。
+SnapKit 让桌面应用在自己的进程内完成截图、标注、无声录屏和导出。Rust 直接引用根 crate，Electron / Node.js 通过 `@chaitin/snapkit` 加载同一套 Rust 实现。默认不启动独立服务、CLI 或网页。宿主控制触发方式、权限和结果去向。
 
 **接入入口**：[接入指南](docs/library-integration.md) · [架构与生命周期](docs/architecture.md) · [Node API](packages/snapkit/README.md) · [构建与验收](docs/build.md) · [旧版说明](docs/legacy/README.md)
 
@@ -9,12 +9,12 @@ SnapKit 让桌面应用在自己的进程内完成截图、选区、标注和导
 | 框选、标注、PNG / 文件 / 剪贴板 | 支持 | 支持 | 支持 | 系统 Portal 取图后编辑 |
 | 逐屏框选与窗口吸附 | 支持 | 支持 | 支持 | 不提供直接窗口吸附 |
 | 另存为对话框、钉图、滚动拼接 | 嵌入式支持，长图需 12.3+ | 不支持 | 不支持 | 不支持 |
-| 交互录屏（开发版，待完整实机验收） | ScreenCaptureKit 12.3+ | Windows 10 2004+，DXGI | X11 / XFixes | ScreenCast Portal + PipeWire |
+| 交互录屏（0.5.0，待完整实机验收） | ScreenCaptureKit 12.3+ | Windows 10 2004+，DXGI | X11 / XFixes | ScreenCast Portal + PipeWire |
 | OCR、翻译和分享 | 宿主提供 | 宿主提供 | 宿主提供 | 宿主提供 |
 
 表格描述源码支持范围，不表示某个安装包包含全部平台。Windows 请用现代 x64 桌面系统，不支持 Windows 7；双屏混合缩放要求宿主启用 PerMonitorV2。Wayland 剪贴板依赖桌面环境。
 
-## 试用录屏（开发版）
+## 试用录屏（0.5.0）
 
 以当前源码构建，**已发布的 v0.4.1 包不含录屏**。录屏不需要第二个 SDK 或外部 FFmpeg 程序。截图与录屏互斥，用户从独立入口选择一块屏幕或其固定区域，再确认开始。只生成本地无声 H.264 MP4，不写剪贴板、不上传。区域内新出现的窗口和通知也会被录制。
 
@@ -24,18 +24,18 @@ cargo run --locked --example library -- record "$PWD/demo.mp4" 15000
 
 示例限定 15 秒，目标文件必须不存在。省略末尾的毫秒数则手动结束。看到「正在录制」后，可在启动示例的交互终端**按回车结束并保存**。macOS 也可以点击浮窗的「结束并保存」或菜单栏的「◼ 停止并保存」。不要用 Ctrl+C 强退，视频可能未封装完成。
 
-Node / Electron 使用同一包的 [record 或 startRecording](packages/snapkit/README.md#录屏开发版)，[示例](examples/electron/demo.cjs)包含独立的截图、录屏按钮。[平台限制及真机验收](docs/build.md#录屏验收)请在分发前核对，尤其是 Linux 整屏录制需要可用的桌面状态区。
+Node / Electron 使用同一包的 [record 或 startRecording](packages/snapkit/README.md#录屏)，[示例](examples/electron/demo.cjs)包含独立的截图、录屏按钮。Electron 主进程可另行调用 [previewRecording](packages/snapkit/README.md#electron-独立预览和本地导出) 预览和另存 MP4 或 WebM。分发前请核对[平台限制及真机验收](docs/build.md#录屏验收)，尤其是 Linux 的锁屏监测和桌面状态区。
 
 ## Electron 主进程
 
 从 GitHub Releases 下载对应版本的 npm 包（未发布到 npm 公共仓库）。确认该版本已发布后，在消费项目目录运行：
 
 ~~~sh
-gh release download v0.4.1 -R chaitin/SnapKit -p 'chaitin-snapkit-0.4.1.tgz'
-npm install ./chaitin-snapkit-0.4.1.tgz
+gh release download v0.5.0 -R chaitin/SnapKit -p 'chaitin-snapkit-0.5.0.tgz'
+npm install ./chaitin-snapkit-0.5.0.tgz
 ~~~
 
-使用 pnpm 时把第二条换成 `pnpm add ./chaitin-snapkit-0.4.1.tgz`。不要直接安装 Git 仓库根目录：原生模块由发布流程编译，源码中不包含 `.node` 文件。也可从仓库的 Releases 页面手动下载。
+使用 pnpm 时把第二条换成 `pnpm add ./chaitin-snapkit-0.5.0.tgz`。不要直接安装 Git 仓库根目录：原生模块由发布流程编译，源码中不包含 `.node` 文件。版本发布前可使用手动 CI 生成的 `snapkit-release` 产物。
 
 ~~~ts
 import { app } from 'electron'
@@ -54,14 +54,16 @@ export async function takeScreenshot() {
 
 ## Rust 引用
 
+标签发布后可固定版本；发布前使用本地源码路径或手动构建的 .crate 包。
+
 ~~~toml
 [dependencies]
-snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.4.1" }
+snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.5.0" }
 ~~~
 
 本地开发也可使用 `snapkit = { path = "../snapkit" }` 引用源码。
 
-若使用交付的 .crate，请先按 gzip tar 解压，path 指向解压后的 snapkit-0.4.1 目录。未发布到 crates.io。下面是没有现成 GUI 事件循环的阻塞示例。
+若使用交付的 .crate，请先按 gzip tar 解压，path 指向解压后的 snapkit-0.5.0 目录。未发布到 crates.io。下面是没有现成 GUI 事件循环的阻塞示例。
 
 ~~~rust
 use snapkit::{SnapKit, Output, Capture, Error};

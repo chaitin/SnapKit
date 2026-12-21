@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.5.0 · 无声录屏与 Electron 预览导出
+
+- Rust、Node.js 和 Electron 沿用同一个 SnapKit 依赖。新增固定区域或单屏录制、倒计时、鼠标显示与时长上限，输出本地无声 H.264 MP4。截图和录屏互斥，不改变原有截图返回值。
+- Rust 使用 `start_recording()`；JS 可用 `record()` 等待成片，或用 `startRecording()` 获取会话。停止保存与取消丢弃是两个操作，已有目标文件不会被覆盖。
+- Electron 主进程可显式调用 `previewRecording()` 预览、另存 MP4 原片，或在支持的运行时导出 VP8 / VP9 WebM。不自动上传或发送。
+- **升级注意**：Node 原生绑定由 API 4 升至 API 5。请整包升级 JS、原生模块和预览资源，不要混用旧版文件。源码构建需要 C++ 编译器，运行时不依赖外部 FFmpeg。
+- 录制要求 macOS 12.3+、Windows 10 2004+ 或受支持的 Linux 桌面。Linux 需要锁屏监测；Wayland 通过系统选择器授权，状态区以示意图标注录制范围。详见[接入说明](packages/snapkit/README.md#录屏)和[验收清单](docs/build.md#录屏验收)。
+
 ## 0.4.1 · 像素放大镜与精确框选
 
 - SDK 默认开启像素放大镜。框选前、拖选和调整绿色边框或手柄时，显示原图像素网格、坐标和色值。放大镜不额外抓屏，也不进入导出图片。

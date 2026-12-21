@@ -1,6 +1,6 @@
 # @chaitin/snapkit
 
-Electron 主进程和 Node.js 的交互式截图组件。原生实现通过 Node-API 直接加载进当前进程，不执行外部 CLI，不依赖独立安装的 SnapKit 应用。禁止从不可信渲染进程或网页调用原生绑定。
+Electron 主进程和 Node.js 的交互式截图、标注与无声录屏 SDK。原生实现通过 Node-API 直接加载进当前进程，不执行外部 CLI，不依赖独立安装的 SnapKit 应用。禁止从不可信渲染进程或网页调用原生绑定。
 
 ~~~js
 import { snapkit, createSnapKit, SnapKitError } from '@chaitin/snapkit'
@@ -21,7 +21,7 @@ CommonJS：`const { snapkit } = require('@chaitin/snapkit')`。项目内有 TS �
 
 三种模式都接受可选 signal: AbortSignal。主进程可在应用退出、账户或会话改变时调用 cancel。确认前不会交付像素，不返回桌面底图。禁止自动重放已经发出的截图；剪贴板属于系统共享资源。异常使用 SnapKitError.code：INVALID_ARGUMENT、BUSY、PERMISSION_DENIED、UNAVAILABLE、CAPTURE_FAILED、OUTPUT_FAILED 或 INCOMPATIBLE。请勿记录图片、标注或文件路径。
 
-## 录屏（开发版）
+## 录屏
 
 录屏使用同一个 `snapkit` 实例，无需再次初始化。JS 与原生模块须一起构建（绑定版本 5）。在主进程把截图与录屏分别绑定到独立按钮；调用前获取 `snapkit.capabilities().recording`。该值仅表示基础平台支持，不检查用户授权、输出路径、桌面状态区或当前是否空闲。选区、录制及保存期间禁用两个发起按钮；竞争调用会报 `BUSY`，不排队。
 
@@ -78,7 +78,7 @@ Linux：录屏依赖可用的 logind 登录会话或支持 GetActive / ActiveCha
 
 ### 像素放大镜与取色
 
-从 v0.4.1 起默认开启，与 `tooltips` 相互独立。传入 `magnifier: false` 只关闭本次请求的放大镜、准星微调和取色，不影响后续截图。请配套升级 JS 和原生模块（绑定 API 4），不要与 API 3 的文件混用。
+从 v0.4.1 起默认开启，与 `tooltips` 相互独立。传入 `magnifier: false` 只关闭本次请求的放大镜、准星微调和取色，不影响后续截图。v0.5.0 使用绑定 API 5，请配套升级 JS 和原生模块，不要与旧文件混用。
 
 ~~~js
 const png = await snapkit.capture() // 默认显示放大镜
