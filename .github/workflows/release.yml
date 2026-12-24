@@ -82,7 +82,28 @@ jobs:
               sudo apt-get install -y --no-install-recommends apparmor ffmpeg xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1
               ;;
             macOS)
-              if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+              if [[ "$RUNNER_ARCH" == X64 ]]; then
+                # Intel 的 Homebrew 已无预编译包。固定两件测试工具，校验后才解压执行。
+                tools=$(mktemp -d "$RUNNER_TEMP/snapkit-ffmpeg.XXXXXX")
+                base=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
+                fetch_tool() {
+                  local name=$1 digest=$2
+                  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                    --retry 2 --connect-timeout 15 --max-time 90 \
+                    "$base/$name-darwin-x64.gz" -o "$tools/$name.gz"
+                  printf '%s  %s\n' "$digest" "$tools/$name.gz" | shasum -a 256 -c -
+                  gzip -dc "$tools/$name.gz" > "$tools/$name"
+                  lipo -verify_arch x86_64 "$tools/$name"
+                  chmod 755 "$tools/$name"
+                }
+                fetch_tool ffmpeg 929b375c1182d956c51f7ac25e0b2b0411fb01f6f407aa15c9758efeb4242106
+                fetch_tool ffprobe d4da574d6e2e197bd259b47d69cf262df9e312af24ad960444f6d806d3d4c186
+                export PATH="$tools:$PATH"
+                echo "$tools" >> "$GITHUB_PATH"
+                ffmpeg -hide_banner -encoders | grep -E '[[:space:]]libx264[[:space:]]'
+              elif ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+                brew install ffmpeg
+              fi
               ;;
             Windows)
               if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then choco install ffmpeg -y --no-progress; fi

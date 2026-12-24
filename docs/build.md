@@ -73,6 +73,8 @@ macOS 全局快捷键、前后台分段计时和焦点回归见[截图响应与�
 
 工作流的 `recording-preview` 在 Windows x64、macOS ARM64 / Intel、Linux x64 / ARM64 独立运行。先跑 Node 文件与会话测试，再用标准 Electron 43.2.0 打开隔离的隐藏预览窗口；这些检查不需要构建原生录屏引擎。任一平台不通过，标签和手动构建都不会进入原生制品打包。
 
+macOS Intel 预览任务使用 [ffmpeg-static b6.1.1](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1) 的两个 x64 压缩包，避免在运行器上从源码编译 Homebrew 依赖。工作流在解压前核对各自的 SHA-256，解压后检查架构和 libx264。升级工具时须同时核对下载地址与上游发布的摘要。工具仅位于测试任务临时目录，不随 SDK 分发。
+
 本地复现需可执行的 Electron、带 libx264 的 ffmpeg 和 ffprobe。Linux 使用允许 Electron 正常启用沙箱的非 root 环境，并安装 Xvfb 和 xauth。Ubuntu 24.04 的 CI 运行器若启用了 AppArmor 用户命名空间限制，工作流会仅为测试用 Electron 的确切路径临时加载 [Chromium 推荐的路径规则](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)，步骤退出时卸载。不要为运行测试关闭沙箱或放宽全局限制。
 
 ~~~sh
