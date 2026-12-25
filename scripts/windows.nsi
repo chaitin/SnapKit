@@ -1,6 +1,6 @@
 Unicode true
 Name "SnapKit"
-OutFile "SnapKit-0.5.0-windows-x64.exe"
+OutFile "SnapKit-0.5.1-windows-x64.exe"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\SnapKit"
 SetCompressor /SOLID lzma
@@ -22,7 +22,7 @@ Section "SnapKit"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\SnapKit.lnk" "$INSTDIR\snapkit-agent.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit" "DisplayName" "SnapKit"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit" "DisplayVersion" "0.5.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit" "DisplayVersion" "0.5.1"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit" "UninstallString" '"$INSTDIR\uninstall.exe"'
 SectionEnd
 

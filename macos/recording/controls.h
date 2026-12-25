@@ -18,6 +18,7 @@ _Static_assert(sizeof(SKRecordStatus) == 24 && offsetof(SKRecordStatus, countdow
 typedef bool (*SKRecordCommand)(void *, bool);
 
 // 仅在 AppKit 主线程使用。采集端只需传入选区、刷新状态、排除浮层和转发系统停止命令。
+API_AVAILABLE(macos(12.3))
 @interface SnapKitRecordingControls : NSObject
 - (instancetype)initWithChinese:(BOOL)chinese target:(void *)target command:(SKRecordCommand)command;
 - (void)openOnScreen:(NSScreen *)screen selection:(NSRect)selected;

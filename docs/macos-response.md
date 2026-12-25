@@ -57,7 +57,7 @@ mark('shortcut')
 ~~~sh
 mkdir -p target/macos-response
 for suite in focus panel scroll; do
-  xcrun clang -fobjc-arc -fblocks "scripts/test-macos-$suite.m" \
+  xcrun clang -mmacosx-version-min=11.0 -fobjc-arc -fblocks "scripts/test-macos-$suite.m" \
     -o "target/macos-response/$suite" -framework AppKit -framework QuartzCore \
     -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics || exit 1
   "target/macos-response/$suite" || exit $?

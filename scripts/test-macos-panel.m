@@ -11,7 +11,16 @@ void sk_input(uint64_t serial, size_t slot, int kind, double x, double y, const 
 static void drain(void) {
     for (int n=0; n<6; n++) sk_drain();
 }
-int main(void) { @autoreleasepool {
+#ifdef SK_TEST_LEGACY_CURSOR
+// 仅在独立测试进程中模拟 14.x 的可用性，不向 SDK 注入测试入口。
+int __isPlatformVersionAtLeast(unsigned platform, unsigned major, unsigned minor, unsigned patch) {
+    assert(platform == 1);
+    return major < 15;
+}
+#endif
+
+int main(int argc, const char **argv) { @autoreleasepool {
+    BOOL cursorOnly=argc==2 && strcmp(argv[1],"--cursor-only")==0;
     // 必须走组件的启动路径，不能由测试替它准备键盘焦点。
     void *bootstrap = sk_layer();
     sk_release(bootstrap);
@@ -24,9 +33,35 @@ int main(void) { @autoreleasepool {
     NSPanel *panel=(__bridge NSPanel *)raw;
     [panel setFrame:NSMakeRect(120,120,360,180) display:NO];
     SnapKitMetalView *view=(SnapKitMetalView *)panel.contentView;
-    sk_show(raw,true);
-    for (int i=0; i<30 && NSApp.keyWindow!=panel; i++) drain();
-    assert(panel.keyWindow && panel.visible);
+    if (!cursorOnly) {
+        sk_show(raw,true);
+        for (int i=0; i<30 && NSApp.keyWindow!=panel; i++) drain();
+        assert(panel.keyWindow && panel.visible);
+    }
+    // 松键停在右下角，再沿四边、四角移动。重复首个位置也要能复用上一次的光标。
+    BOOL legacy=YES;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0,*)) {
+        legacy=![NSCursor respondsToSelector:@selector(frameResizeCursorFromPosition:inDirections:)];
+    }
+#endif
+    int kinds[]={3,3,1,4,2,3,1,4,2,0};
+    for (size_t i=0;i<sizeof(kinds)/sizeof(kinds[0]);i++) {
+        int kind=kinds[i];
+        sk_cursor(raw,kind);
+        assert(view.cursorKind==kind && view.toolCursor);
+        if (legacy) {
+            if (kind==1) assert(view.toolCursor==NSCursor.resizeUpDownCursor);
+            if (kind==2) assert(view.toolCursor==NSCursor.resizeLeftRightCursor);
+            if (kind==3 || kind==4) assert(view.toolCursor==diagonalCursor(kind==3));
+        }
+    }
+    assert(view.toolCursor==NSCursor.crosshairCursor);
+#ifdef SK_TEST_LEGACY_CURSOR
+    assert(legacy);
+#endif
+    fprintf(stderr,"缩放光标：%s\n",legacy?"旧系统回退":"系统边框");
+    if (cursorOnly) { sk_close(raw); return 0; }
     [panel makeFirstResponder:nil];
     sk_ime(raw,true,100,100,600,320,16,false,0xff0000,NULL);
     SnapKitTextEditor *editor=view.editor;

@@ -1,0 +1,9 @@
+# 必须传给整个目标依赖图，而不是仅给最终的 cargo rustc 或示例 EXE。
+# cc 读取 CARGO_CFG_TARGET_FEATURE，给 OpenH264 的 MSVC 编译单元选择 /MT。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Windows 10 RS5（1809 / LTSC 2019）头文件基线，只影响此目标的 cc 编译单元。
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "-DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006"
+CXXFLAGS_x86_64_pc_windows_msvc = "-DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006"

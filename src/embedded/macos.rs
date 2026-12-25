@@ -1370,6 +1370,12 @@ mod tests {
             assert_eq!(selection.region, Some(area));
             selection.release();
             assert_eq!(selection.confirmed(), Some(area));
+            // 鼠标松开时没有新的移动事件，也会立即更新选区角落的光标。
+            let overlay = Overlay::from_size(size, 2., view, &selection, crate::Target::Png);
+            assert_eq!(
+                selection.cursor(view, to, 2., overlay.hover(to)),
+                winit::window::CursorIcon::NeswResize
+            );
         }
     }
 

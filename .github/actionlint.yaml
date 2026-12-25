@@ -1,0 +1,2 @@
+self-hosted-runner:
+  labels: [macos13-x64, macos13-arm64, win10-1809, win10-ltsc2019, win10-22h2, win11-x64]

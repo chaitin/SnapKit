@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.5.1 · 三端原生兼容性修复
+
+- Windows x64 Node 模块及 OpenH264 静态链接 MSVC CRT，不再要求安装 VC++ Redistributable。发布前检查最终 npm 包内的 Windows PE 导入，并用 Node 和 Electron utilityProcess 验证初始化。
+- Linux x64、ARM64 的 Node 模块切换到 glibc 2.28 构建基线，消除包括 hypot、hypotf 在内的高版本符号依赖。发布前检查最终包的 ELF、基线容器加载、X11 交互和 Wayland Portal 请求。
+
+- 按架构固定 Rust、Objective-C 和 C/C++ 部署目标，保留 macOS 15 以前的四向缩放光标。调用新光标 API 前同时检查系统版本与选择子。
+- 弱链接 ScreenCaptureKit，保留录屏、长截图的 12.3 检查和单帧降级的 14.0 检查。发布前分别检查通用模块的两个切片。Node 绑定仍为 API 5。
+
 ## 0.5.0 · 无声录屏与 Electron 预览导出
 
 - Rust、Node.js 和 Electron 沿用同一个 SnapKit 依赖。新增固定区域或单屏录制、倒计时、鼠标显示与时长上限，输出本地无声 H.264 MP4。截图和录屏互斥，不改变原有截图返回值。

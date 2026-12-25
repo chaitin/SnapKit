@@ -9,12 +9,12 @@ SnapKit 让桌面应用在自己的进程内完成截图、标注、无声录屏
 | 框选、标注、PNG / 文件 / 剪贴板 | 支持 | 支持 | 支持 | 系统 Portal 取图后编辑 |
 | 逐屏框选与窗口吸附 | 支持 | 支持 | 支持 | 不提供直接窗口吸附 |
 | 另存为对话框、钉图、滚动拼接 | 嵌入式支持，长图需 12.3+ | 不支持 | 不支持 | 不支持 |
-| 交互录屏（0.5.0，待完整实机验收） | ScreenCaptureKit 12.3+ | Windows 10 2004+，DXGI | X11 / XFixes | ScreenCast Portal + PipeWire |
+| 交互录屏（0.5.1，待完整实机验收） | ScreenCaptureKit 12.3+ | Windows 10 2004+，DXGI | X11 / XFixes | ScreenCast Portal + PipeWire |
 | OCR、翻译和分享 | 宿主提供 | 宿主提供 | 宿主提供 | 宿主提供 |
 
-表格描述源码支持范围，不表示某个安装包包含全部平台。Windows 请用现代 x64 桌面系统，不支持 Windows 7；双屏混合缩放要求宿主启用 PerMonitorV2。Wayland 剪贴板依赖桌面环境。
+Desktop 接入目标：macOS 13+（Intel / Apple Silicon）、Windows 10/11 x64（不接入 Win7）及 Linux glibc 2.28+（x64 / ARM64，X11 / Wayland）。构建基线不等于全功能实机验收。Windows 1809 和 LTSC 2019 只开放截图，不开放录屏；混合缩放要求宿主启用 PerMonitorV2。Linux 还需桌面运行库，详见[构建与验收](docs/build.md#linux-二进制基线)。
 
-## 试用录屏（0.5.0）
+## 试用录屏（0.5.1）
 
 以当前源码构建，**已发布的 v0.4.1 包不含录屏**。录屏不需要第二个 SDK 或外部 FFmpeg 程序。截图与录屏互斥，用户从独立入口选择一块屏幕或其固定区域，再确认开始。只生成本地无声 H.264 MP4，不写剪贴板、不上传。区域内新出现的窗口和通知也会被录制。
 
@@ -31,11 +31,11 @@ Node / Electron 使用同一包的 [record 或 startRecording](packages/snapkit/
 从 GitHub Releases 下载对应版本的 npm 包（未发布到 npm 公共仓库）。确认该版本已发布后，在消费项目目录运行：
 
 ~~~sh
-gh release download v0.5.0 -R chaitin/SnapKit -p 'chaitin-snapkit-0.5.0.tgz'
-npm install ./chaitin-snapkit-0.5.0.tgz
+gh release download v0.5.1 -R chaitin/SnapKit -p 'chaitin-snapkit-0.5.1.tgz'
+npm install ./chaitin-snapkit-0.5.1.tgz
 ~~~
 
-使用 pnpm 时把第二条换成 `pnpm add ./chaitin-snapkit-0.5.0.tgz`。不要直接安装 Git 仓库根目录：原生模块由发布流程编译，源码中不包含 `.node` 文件。版本发布前可使用手动 CI 生成的 `snapkit-release` 产物。
+使用 pnpm 时把第二条换成 `pnpm add ./chaitin-snapkit-0.5.1.tgz`。不要直接安装 Git 仓库根目录：原生模块由发布流程编译，源码中不包含 `.node` 文件。版本发布前可使用手动 CI 生成的 `snapkit-release` 产物。
 
 ~~~ts
 import { app } from 'electron'
@@ -58,12 +58,12 @@ export async function takeScreenshot() {
 
 ~~~toml
 [dependencies]
-snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.5.0" }
+snapkit = { git = "https://github.com/chaitin/SnapKit.git", tag = "v0.5.1" }
 ~~~
 
 本地开发也可使用 `snapkit = { path = "../snapkit" }` 引用源码。
 
-若使用交付的 .crate，请先按 gzip tar 解压，path 指向解压后的 snapkit-0.5.0 目录。未发布到 crates.io。下面是没有现成 GUI 事件循环的阻塞示例。
+若使用交付的 .crate，请先按 gzip tar 解压，path 指向解压后的 snapkit-0.5.1 目录。未发布到 crates.io。下面是没有现成 GUI 事件循环的阻塞示例。
 
 ~~~rust
 use snapkit::{SnapKit, Output, Capture, Error};

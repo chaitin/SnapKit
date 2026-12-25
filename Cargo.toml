@@ -1,9 +1,9 @@
 [package]
 name = "snapkit"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "进程内原生交互截图、标注与无声录屏 SDK"
-include = ["Cargo.toml", "Cargo.lock", "build.rs", "src/**", "macos/panel.m", "macos/scroll.inc", "macos/record.m", "macos/recording/*.h", "macos/recording/*.m", "README.md", "tests/fixtures/weights-test.ttc", "tests/fixtures/OFL.txt", "examples/library.rs"]
+include = ["Cargo.toml", "Cargo.lock", "build.rs", "src/**", "macos/deployment-targets", "macos/panel.m", "macos/scroll.inc", "macos/record.m", "macos/recording/*.h", "macos/recording/*.m", "README.md", "tests/fixtures/weights-test.ttc", "tests/fixtures/OFL.txt", "examples/library.rs"]
 
 [workspace]
 members = ["crates/snapkit-napi"]
@@ -48,7 +48,7 @@ tray-icon = { version = "0.21.2", default-features = false, optional = true }
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
-cc = "1"
+cc = "1.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.25"

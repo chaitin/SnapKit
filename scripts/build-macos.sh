@@ -5,14 +5,14 @@ cd "$(dirname "$0")/.."
 out="${CARGO_TARGET_DIR:-target}/release"
 if [ "${SNAPKIT_UNIVERSAL:-0}" = 1 ]; then
     root="${CARGO_TARGET_DIR:-target}"
-    cargo build --locked --release --features standalone --bins --target aarch64-apple-darwin --target x86_64-apple-darwin
+    sh scripts/cargo-macos.sh --universal build --locked --release --features standalone --bins
     out="$root/universal/release"
     mkdir -p "$out"
     for bin in snapkit snapkit-agent; do
         lipo -create "$root/aarch64-apple-darwin/release/$bin" "$root/x86_64-apple-darwin/release/$bin" -output "$out/$bin"
     done
 else
-    cargo build --locked --release --features standalone --bins
+    sh scripts/cargo-macos.sh build --locked --release --features standalone --bins
 fi
 app="$out/SnapKit.app"
 identity="${1:--}"

@@ -1,3 +1,12 @@
+// 环境中的 RUSTFLAGS 可能覆盖工作区配置，不能悄悄产出依赖 VC++ 运行库的模块。
+#[cfg(all(
+    target_os = "windows",
+    target_arch = "x86_64",
+    target_env = "msvc",
+    not(target_feature = "crt-static")
+))]
+compile_error!("Windows x64 MSVC 原生模块必须启用 -C target-feature=+crt-static");
+
 use napi::{
     Env, Result, Task,
     bindgen_prelude::{AsyncTask, Buffer},

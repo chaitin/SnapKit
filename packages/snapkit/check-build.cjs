@@ -23,10 +23,11 @@ function fingerprint() {
       hash.update(rel + '\0' + content + '\0')
     }
   }
-  for (const rel of ['Cargo.lock','Cargo.toml','build.rs','src','macos','crates/snapkit-napi/src',
+  for (const rel of ['.cargo/config.toml','Cargo.lock','Cargo.toml','build.rs','src','macos','crates/snapkit-napi/src',
     'crates/snapkit-napi/build.rs','crates/snapkit-napi/Cargo.toml','packages/snapkit/package.json',
     'packages/snapkit/index.cjs','packages/snapkit/index.mjs','packages/snapkit/index.d.ts',
-    'packages/snapkit/preview']) add(rel)
+    'packages/snapkit/preview','scripts/build-node.sh','scripts/cargo-macos.sh',
+    'scripts/linux-glibc.Dockerfile']) add(rel)
   return hash.digest('hex')
 }
 

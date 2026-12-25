@@ -78,7 +78,7 @@ Linux：录屏依赖可用的 logind 登录会话或支持 GetActive / ActiveCha
 
 ### 像素放大镜与取色
 
-从 v0.4.1 起默认开启，与 `tooltips` 相互独立。传入 `magnifier: false` 只关闭本次请求的放大镜、准星微调和取色，不影响后续截图。v0.5.0 使用绑定 API 5，请配套升级 JS 和原生模块，不要与旧文件混用。
+从 v0.4.1 起默认开启，与 `tooltips` 相互独立。传入 `magnifier: false` 只关闭本次请求的放大镜、准星微调和取色，不影响后续截图。v0.5.1 使用绑定 API 5，请配套升级 JS 和原生模块，不要与旧文件混用。
 
 ~~~js
 const png = await snapkit.capture() // 默认显示放大镜
@@ -143,7 +143,9 @@ async function captureWithTools({ ocr, translate, share }) {
 
 ## 打包
 
-- 预编译目标：macOS 通用 arm64/x64、Windows x64、Linux glibc x64/arm64（Debian 12 构建）。不支持 Alpine/musl、Linux 无桌面和原生模块被策略禁止的环境。
+- Desktop 目标：macOS 13+ 通用 arm64/x64、Windows 10/11 x64、Linux glibc 2.28+ x64/arm64（EL8 构建）。不接入 Win7，不支持 Alpine/musl、Linux 无桌面及原生模块被策略禁止的环境。Windows 10 1809 / LTSC 2019 可接入截图；录屏需 2004+，请检查 snapkit.capabilities().recording。
+- glibc 版本并非唯一条件。Linux 包依赖 libstdc++.so.6、libgcc_s.so.1、libgbm.so.1、libxcb.so.1、libpipewire-0.3.so.0 等，ARM64 还直接链接 libEGL.so.1。即使只使用 X11 截图也需要安装 PipeWire 客户端库，不要求 X11 截图启动 PipeWire 服务。统信 UOS 和银河麒麟请分别核对库、桌面后端和显卡驱动，不能仅按发行版名称判定兼容。
+- 从 0.5.1 起，Windows x64 预编译模块静态链接 MSVC CRT。SnapKit 不要求另装 VC++ Redistributable、复制运行库 DLL 或修改 PATH。请整包更新并重启宿主；系统图形组件、驱动和可交互桌面仍是截图所需条件。
 - Electron：在 **main** 侧将 @chaitin/snapkit 设为打包器 external，作为 dependencies 安装；不要嵌入渲染端。electron-builder 配置 `asarUnpack: ['**/@chaitin/snapkit/native/*.node']`。按目标系统裁掉非本平台二进制后签署最终应用，macOS Hardened Runtime 需使用宿主的签名身份签署 .node。不要关闭签名验证。不要在 init 或 capture 前抢先设置系统授权。
 - macOS 录屏权限归宿主，需在主线程调用。Windows 宿主建议 PerMonitorV2。Linux 要求 X11 或 Wayland（XDG Desktop Portal 和相应桌面后端）。Debian 12 需 libegl1、libgbm1、libpipewire-0.3-0、libxcb1、libxcb-randr0、libxkbcommon0、libxkbcommon-x11-0、libwayland-client0、libxrandr2、libxi6、libxcursor1、libxinerama1、libx11-xcb1 和可用 GPU 驱动。Linux 复制后若无剪贴板管理器，需保持宿主进程运行。
 - 业务主进程应通过固定事件和来源验证触发截图，不接受任意页面传入的可执行路径、输出路径或控制指令。跨产品共享进程不属于库模式；每个应用单独控制版本与权限。

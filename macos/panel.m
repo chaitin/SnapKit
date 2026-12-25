@@ -346,7 +346,8 @@ static NSCursor *diagonalCursor(BOOL descending) {
 static NSCursor *toolCursor(int kind) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0,*)) {
-        if (kind>=1 && kind<=4) {
+        if (kind>=1 && kind<=4 &&
+            [NSCursor respondsToSelector:@selector(frameResizeCursorFromPosition:inDirections:)]) {
             const NSCursorFrameResizePosition positions[]={NSCursorFrameResizePositionTop,NSCursorFrameResizePositionLeft,NSCursorFrameResizePositionTopLeft,NSCursorFrameResizePositionTopRight};
             return [NSCursor frameResizeCursorFromPosition:positions[kind-1] inDirections:NSCursorFrameResizeDirectionsAll];
         }
