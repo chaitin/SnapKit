@@ -78,7 +78,7 @@ Linux：录屏依赖可用的 logind 登录会话或支持 GetActive / ActiveCha
 
 ### 像素放大镜与取色
 
-从 v0.4.1 起默认开启，与 `tooltips` 相互独立。传入 `magnifier: false` 只关闭本次请求的放大镜、准星微调和取色，不影响后续截图。v0.5.1 使用绑定 API 5，请配套升级 JS 和原生模块，不要与旧文件混用。
+从 v0.4.1 起默认开启，与 `tooltips` 相互独立。传入 `magnifier: false` 只关闭本次请求的放大镜、准星微调和取色，不影响后续截图。v0.5.2 使用绑定 API 5，请配套升级 JS 和原生模块，不要与旧文件混用。
 
 ~~~js
 const png = await snapkit.capture() // 默认显示放大镜

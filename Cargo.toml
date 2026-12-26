@@ -1,6 +1,6 @@
 [package]
 name = "snapkit"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "进程内原生交互截图、标注与无声录屏 SDK"
 include = ["Cargo.toml", "Cargo.lock", "build.rs", "src/**", "macos/deployment-targets", "macos/panel.m", "macos/scroll.inc", "macos/record.m", "macos/recording/*.h", "macos/recording/*.m", "README.md", "tests/fixtures/weights-test.ttc", "tests/fixtures/OFL.txt", "examples/library.rs"]

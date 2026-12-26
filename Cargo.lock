@@ -3569,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "snapkit"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -3607,7 +3607,7 @@ dependencies = [
 
 [[package]]
 name = "snapkit-napi"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "napi",
  "napi-build",

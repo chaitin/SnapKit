@@ -120,7 +120,7 @@ struct Trace {
     start: Instant,
     enabled: bool,
     events: Arc<Mutex<Vec<Stamp>>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     request: Option<u64>,
 }
 
@@ -130,11 +130,11 @@ impl Trace {
             start: Instant::now(),
             enabled,
             events: Arc::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             request: None,
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn embedded(&mut self, serial: u64, native: Option<Instant>, rust: Instant) {
         self.enable_embedded(
             serial,
@@ -143,7 +143,7 @@ impl Trace {
             std::env::var_os("SNAPKIT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")),
         );
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn enable_embedded(
         &mut self,
         serial: u64,
@@ -182,7 +182,7 @@ impl Trace {
             us,
         };
         let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let timing = self.request.map(|request| {
             // 多屏并行时按各自的前一个阶段计时，累计时间均以本次入口为零点。
             let previous = events
@@ -205,10 +205,35 @@ impl Trace {
                 "[SnapKit:trace] request={request} screen={index} stage={stage} delta_us={delta} total_us={us}"
             );
         }
+        #[cfg(windows)]
+        if let Some((request, delta)) = timing {
+            // utilityProcess 的 stderr 可能无人消费。诊断允许丢行，不允许阻塞窗口线程。
+            use std::sync::{OnceLock, mpsc};
+            static LOG: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+            let log = LOG.get_or_init(|| {
+                let (tx, rx) = mpsc::sync_channel::<String>(128);
+                std::thread::Builder::new()
+                    .name("snapkit-trace".into())
+                    .spawn(move || {
+                        use std::io::Write;
+                        for line in rx {
+                            let _ = writeln!(std::io::stderr().lock(), "{line}");
+                        }
+                    })
+                    .ok()
+                    .map(|_| tx)
+            });
+            if let Some(tx) = log {
+                let index = screen.map_or(-1, |i| i as i64);
+                let _ = tx.try_send(format!(
+                    "[SnapKit:trace] request={request} screen={index} stage={stage} delta_us={delta} total_us={us}"
+                ));
+            }
+        }
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod trace_tests {
     use super::*;
 

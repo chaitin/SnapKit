@@ -51,6 +51,11 @@ enum Message {
     Quit,
     Begin(Owner),
     Frames(u64, Result<Vec<RgbaImage>>),
+    #[cfg(windows)]
+    Prepare(u64, std::iter::Enumerate<std::vec::IntoIter<RgbaImage>>),
+    #[cfg(windows)]
+    Reveal(u64),
+    #[cfg(not(windows))]
     Present(u64, usize, RgbaImage),
     #[cfg(not(windows))]
     Candidates(u64, Vec<Vec<Region>>),
@@ -110,6 +115,8 @@ struct Screen {
     modifiers: ModifiersState,
     pending_key: Option<NamedKey>,
     portal: bool,
+    #[cfg(windows)]
+    batched: bool,
 }
 
 impl Screen {
@@ -182,7 +189,26 @@ impl Screen {
             modifiers: ModifiersState::empty(),
             pending_key: None,
             portal: display.is_none(),
+            #[cfg(windows)]
+            batched: false,
         })
+    }
+
+    fn hide(&self) {
+        #[cfg(windows)]
+        if self.batched {
+            return platform::hide_overlay(&self.window);
+        }
+        self.window.set_visible(false);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn focus(&self) {
+        #[cfg(windows)]
+        if self.batched {
+            return platform::focus_overlay(&self.window);
+        }
+        self.window.focus_window();
     }
 
     #[cfg(windows)]
@@ -308,6 +334,8 @@ struct Session {
     had_focus: bool,
     #[cfg(windows)]
     notification_window: Option<Arc<Window>>,
+    #[cfg(windows)]
+    waiting_gpu: Option<u64>,
 }
 
 impl Session {
@@ -457,21 +485,12 @@ impl Session {
         if self.screens.len() != frames.len() || frames.is_empty() {
             return Err(Error::Capture);
         }
-        // 取帧时鼠标可能已跨屏，必须连同窗口和图像一起换序。
+        // 取帧后不再换序。采集、绘制和诊断始终使用同一个屏幕编号。
         #[cfg(windows)]
-        let frames = {
-            let mut frames = frames;
-            if let Some(cursor) = platform::cursor()
-                && let Some(i) = self.displays.iter().position(|d| d.contains(cursor))
-            {
-                self.screens[i].pointer = Some(self.displays[i].local(cursor));
-                self.displays.swap(0, i);
-                self.screens.swap(0, i);
-                frames.swap(0, i);
-            }
-            frames
-        };
-        // 副屏延后上传。只取一次初始位置，避免指针跨屏时两块屏幕各留下一个放大镜。
+        if let Some((i, point)) = self.cursor_screen() {
+            self.screens[i].pointer = Some(point);
+        }
+        // 其他平台副屏延后上传。只取一次初始位置，避免两块屏幕各留下一个放大镜。
         #[cfg(not(windows))]
         if self.magnifying()
             && !self.displays.is_empty()
@@ -508,12 +527,17 @@ impl Session {
                 });
             }
         }
-        // 屏障已通过，先让光标屏可操作，不在同一个回调中上传全部副屏。
+        #[cfg(windows)]
+        if frames.len() > 1 {
+            for screen in &mut self.screens {
+                screen.batched = true;
+            }
+            return self.prepare_next(serial, frames.into_iter().enumerate());
+        }
         let mut frames = frames.into_iter();
         self.present(0, frames.next().ok_or(Error::Capture)?)?;
-        self.ready = true;
-        self.trace.mark("input_ready");
-        self.deadline = Some(Instant::now() + IDLE_TIMEOUT);
+        self.input_ready();
+        #[cfg(not(windows))]
         for (i, frame) in frames.enumerate() {
             self.proxy
                 .send_event(Message::Present(serial, i + 1, frame))
@@ -522,7 +546,109 @@ impl Session {
         Ok(())
     }
 
+    fn input_ready(&mut self) {
+        self.ready = true;
+        self.trace.mark("input_ready");
+        self.deadline = Some(Instant::now() + IDLE_TIMEOUT);
+    }
+
+    #[cfg(windows)]
+    fn cursor_screen(&self) -> Option<(usize, Point)> {
+        let cursor = platform::cursor()?;
+        let i = self.displays.iter().position(|d| d.contains(cursor))?;
+        Some((i, self.displays[i].local(cursor)))
+    }
+
+    #[cfg(windows)]
+    fn check_startup(&self) -> Result<()> {
+        self.check_owner()?;
+        if self.deadline.is_none_or(|end| Instant::now() >= end) {
+            return Err(Error::Capture);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn prepare_next(
+        &mut self,
+        serial: u64,
+        mut frames: std::iter::Enumerate<std::vec::IntoIter<RgbaImage>>,
+    ) -> Result<()> {
+        // 每屏提交后交还消息泵。最后一屏也不直接显示，先处理排队的锁屏和 DPI 通知。
+        self.check_startup()?;
+        let (i, frame) = frames.next().ok_or(Error::Capture)?;
+        Screen::fit_overlay(&self.screens[i].window, &self.displays[i])?;
+        self.prepare_frame(i, frame)?;
+        if frames.len() == 0 {
+            self.waiting_gpu = Some(serial);
+        } else {
+            self.proxy
+                .send_event(Message::Prepare(serial, frames))
+                .map_err(|_| Error::Unavailable)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn reveal(&mut self, el: &ActiveEventLoop, serial: u64) -> Result<()> {
+        self.check_startup()?;
+        self.check_layout(el)?;
+        let (focus, point) = self.cursor_screen().ok_or(Error::Cancelled)?;
+        if self.screens[focus].pointer.is_none() {
+            // 等待时发生跨屏：只重画旧屏和新屏，修正后的帧也必须通过 GPU 屏障。
+            let magnifier = self.magnifying();
+            let renderer = self.renderer.as_mut().ok_or(Error::Unavailable)?;
+            for (i, screen) in self.screens.iter_mut().enumerate() {
+                if i == focus {
+                    screen.pointer = Some(point);
+                    screen.hover(screen.view().ok_or(Error::Capture)?, point);
+                } else if screen.pointer.is_some() {
+                    screen.leave(magnifier);
+                } else {
+                    continue;
+                }
+                screen.draw(renderer, self.target, magnifier)?;
+                self.trace.screen("cursor_resubmit", i);
+            }
+            self.waiting_gpu = Some(serial);
+            return Ok(());
+        }
+        self.trace.mark("first_frames_ready");
+        let mut windows = Vec::with_capacity(self.screens.len());
+        for (screen, display) in self.screens.iter().zip(&self.displays) {
+            if screen.frame.is_none()
+                || screen.window.is_visible() != Some(false)
+                || screen.window.inner_position().ok() != Some(display.origin.into())
+                || screen.window.inner_size() != display.size.into()
+            {
+                return Err(Error::Capture);
+            }
+            windows.push(screen.window.as_ref());
+        }
+        self.trace.mark("reveal_begin");
+        self.check_startup()?;
+        platform::show_overlays(&windows)?;
+        self.trace.mark("reveal_end");
+        self.check_owner()?;
+        self.screens[focus].focus();
+        self.trace.screen("focus_requested", focus);
+        self.input_ready();
+        Ok(())
+    }
+
     fn present(&mut self, i: usize, frame: RgbaImage) -> Result<()> {
+        self.prepare_frame(i, frame)?;
+        #[cfg(windows)]
+        self.check_startup()?;
+        let window = &self.screens[i].window;
+        window.set_visible(true);
+        if i == 0 {
+            window.focus_window();
+        }
+        Ok(())
+    }
+
+    fn prepare_frame(&mut self, i: usize, frame: RgbaImage) -> Result<()> {
         let magnifier = self.magnifying();
         let screen = &mut self.screens[i];
         let renderer = self.renderer.as_mut().ok_or(Error::Unavailable)?;
@@ -554,10 +680,6 @@ impl Session {
         }
         screen.draw(renderer, self.target, magnifier)?;
         self.trace.screen("first_submit", i);
-        screen.window.set_visible(true);
-        if i == 0 {
-            screen.window.focus_window();
-        }
         Ok(())
     }
 
@@ -577,7 +699,11 @@ impl Session {
         self.portal_cancel.take(); // 关闭本次请求的通道，唤醒仍在等待系统回包的线程。
         let job = self.owner.take()?;
         for screen in &self.screens {
-            screen.window.set_visible(false);
+            screen.hide();
+        }
+        #[cfg(windows)]
+        {
+            self.waiting_gpu = None;
         }
         self.screens.clear();
         self.lost_focus = None;
@@ -613,7 +739,7 @@ impl Session {
                 // 不使用全局键盘监听，也不把倒计时画面交给采集后端。
                 for (i, s) in self.screens.iter().enumerate() {
                     if i != index {
-                        s.window.set_visible(false);
+                        s.hide();
                     }
                 }
                 let s = &mut self.screens[index];
@@ -631,7 +757,7 @@ impl Session {
                     s.window
                         .set_outer_position(winit::dpi::PhysicalPosition::new(x, d.origin.1 + 32));
                 }
-                s.window.focus_window();
+                s.focus();
                 s.window.request_redraw();
                 self.deadline = None;
                 self.lost_focus = None;
@@ -851,7 +977,7 @@ impl Session {
             }
             screen.window.request_redraw();
             if handoff && !screen.window.has_focus() {
-                screen.window.focus_window();
+                screen.focus();
             }
         }
         let screen = &mut self.screens[i];
@@ -964,12 +1090,17 @@ impl Session {
                 }
             }
             WindowEvent::Resized(size) => {
-                screen.picker.clear();
-                // 创建期间排队的旧尺寸不能覆盖已经对齐的渲染表面。
+                // Windows 遮罩在 attach 前已经按物理像素配置。忽略创建时的旧尺寸和
+                // 显示时重复的 WM_SIZE，避免重建交换链丢掉已绘制的首帧。倒计时另行处理。
                 #[cfg(windows)]
-                if size != screen.window.inner_size() {
+                if !screen.portal
+                    && (!self.ready
+                        || size != screen.window.inner_size()
+                        || self.displays[i].size == (size.width, size.height))
+                {
                     return Ok(());
                 }
+                screen.picker.clear();
                 if !screen.portal
                     && self.ready
                     && self.displays[i].size != (size.width, size.height)
@@ -1050,7 +1181,7 @@ impl Session {
                     ));
                 }
             }
-            WindowEvent::CursorLeft { .. } => screen.leave(magnifier),
+            WindowEvent::CursorLeft { .. } if self.ready => screen.leave(magnifier),
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -1237,6 +1368,15 @@ impl ApplicationHandler<Message> for Session {
             Message::Frames(serial, result) if active == Some(serial) => {
                 result.and_then(|frames| self.show(el, serial, frames))
             }
+            #[cfg(windows)]
+            Message::Prepare(serial, frames) if active == Some(serial) && !self.ready => {
+                self.prepare_next(serial, frames)
+            }
+            #[cfg(windows)]
+            Message::Reveal(serial) if active == Some(serial) && !self.ready => {
+                self.reveal(el, serial)
+            }
+            #[cfg(not(windows))]
             Message::Present(serial, i, frame) if active == Some(serial) => {
                 self.check_owner().and_then(|_| self.present(i, frame))
             }
@@ -1268,6 +1408,34 @@ impl ApplicationHandler<Message> for Session {
         if self.check_owner().is_err() {
             self.finish(el, Err(Error::Cancelled));
             return;
+        }
+        #[cfg(windows)]
+        if let Some(serial) = self.waiting_gpu {
+            let result = self.check_startup().and_then(|_| {
+                self.renderer
+                    .as_ref()
+                    .ok_or(Error::Unavailable)?
+                    .first_frames_done()
+            });
+            match result {
+                Ok(false) => {
+                    el.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(2),
+                    ));
+                    return;
+                }
+                Ok(true) => {
+                    self.waiting_gpu = None;
+                    if self.proxy.send_event(Message::Reveal(serial)).is_err() {
+                        self.finish(el, Err(Error::Unavailable));
+                        return;
+                    }
+                }
+                Err(error) => {
+                    self.finish(el, Err(error));
+                    return;
+                }
+            }
         }
         #[cfg(not(target_os = "macos"))]
         if let Some((index, until)) = self
@@ -1445,6 +1613,8 @@ fn run(initialized: Option<std::sync::mpsc::Sender<EventLoopProxy<Message>>>) ->
         had_focus: false,
         #[cfg(windows)]
         notification_window: None,
+        #[cfg(windows)]
+        waiting_gpu: None,
     };
     event_loop
         .run_app(&mut session)
@@ -1456,6 +1626,64 @@ fn run(initialized: Option<std::sync::mpsc::Sender<EventLoopProxy<Message>>>) ->
 mod tests {
     use super::*;
     use crate::render::ColorKey;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "仅限隔离 Windows 桌面：显示三个合成窗口，不抓屏"]
+    fn windows_overlay_batch_preserves_physical_bounds_and_can_hide() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        struct Probe;
+        impl ApplicationHandler for Probe {
+            fn resumed(&mut self, el: &ActiveEventLoop) {
+                let mut renderer = Renderer::new();
+                let mut screens = Vec::new();
+                for (i, scale) in [1.0, 1.5, 1.75].into_iter().enumerate() {
+                    let display = Display {
+                        key: i as u32,
+                        origin: (40 + 250 * i as i32, 100),
+                        size: (240, 150),
+                        scale,
+                    };
+                    let mut s =
+                        Screen::new(el, Some(&display), &mut renderer, Target::Png).unwrap();
+                    let frame = RgbaImage::from_pixel(240, 150, image::Rgba([20, 80, 160, 255]));
+                    let texture = renderer.upload(&frame).unwrap();
+                    s.frame = Some((frame, texture));
+                    s.draw(&mut renderer, Target::Png, false).unwrap();
+                    screens.push(s);
+                    assert!(screens.iter().all(|s| s.window.is_visible() == Some(false)));
+                }
+                let deadline = Instant::now() + CAPTURE_TIMEOUT;
+                while !renderer.first_frames_done().unwrap() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let windows: Vec<_> = screens.iter().map(|s| s.window.as_ref()).collect();
+                platform::show_overlays(&windows).unwrap();
+                for (i, window) in windows.iter().enumerate() {
+                    assert_eq!(window.is_visible(), Some(true));
+                    assert_eq!(window.inner_size(), PhysicalSize::new(240, 150));
+                    assert_eq!(
+                        window.inner_position().unwrap(),
+                        (40 + 250 * i as i32, 100).into()
+                    );
+                    platform::hide_overlay(window);
+                    assert_eq!(window.is_visible(), Some(false));
+                }
+                renderer.reset();
+                el.exit();
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+
+        EventLoop::builder()
+            .with_any_thread(true)
+            .build()
+            .unwrap()
+            .run_app(&mut Probe)
+            .unwrap();
+    }
 
     #[test]
     fn pending_escape_or_enter_wins_over_color_key_on_either_screen() {

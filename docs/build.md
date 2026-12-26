@@ -6,13 +6,13 @@
 
 [发布工作流](../.github/workflows/release.yml) 在 main 推送或拉取请求时执行基础检查及跨平台录屏预览测试。使用 `gh workflow run release.yml --ref main -R chaitin/SnapKit` 可手动构建全部平台并生成名为 `snapkit-release` 的工作流产物，不创建公开版本。只有推送与 Cargo 和 npm 包版本一致的 `v主版本.次版本.修订号` 标签才会发布。
 
-正式发布前先确认对应修订已通过检查和实机验收。以 0.5.1 为例，维护者可在对应提交上运行 `git tag v0.5.1`，再单独执行 `git push origin refs/tags/v0.5.1`。不要移动已发布的标签。
+正式发布前先确认对应修订已通过检查和实机验收。以 0.5.2 为例，维护者可在对应提交上运行 `git tag v0.5.2`，再单独执行 `git push origin refs/tags/v0.5.2`。不要移动已发布的标签。
 
 macOS 通用模块、Windows x64 模块、Linux EL8 x64 和 ARM64 模块分别在对应环境构建。聚合任务核对版本、接口、源码指纹和文件摘要后生成一个 npm 包。直接检查包内的 PE 和 ELF；安装同一个 tgz 后检查 Mach-O 两个切片和三端加载。仅在检查通过且推送版本标签时发布到 GitHub Releases，不向 npm 或 crates.io 发布。
 
 托管执行器不是最低版本的实机。仅在 main 手动触发且显式选中 desktop_lab 时，追加自托管隔离桌面验收（不自动截图）。需要预先提供标签 macos13-x64、macos13-arm64、win10-1809、win10-ltsc2019、win10-22h2、win11-x64。macOS 13.0.x 需预装原生 Node 22、npm 和 gh，使用 shell 获取当前提交的检查脚本与本次产物，避免 Node 24 的 13.5 下限。Windows 需有 Git Bash。脚本核对系统版本、硬件架构和 LTSC 标识，拒绝转译环境。没有对应机器不要勾选，未执行不能计为通过。Windows 还需干净快照和正式签名宿主的交互验收。
 
-正式发布后在空目录运行 `gh release download v0.5.1 -R chaitin/SnapKit`，使用 `sha256sum --check SHA256SUMS`（macOS：`shasum -a 256 -c SHA256SUMS`）核对文件。校验和不能代替平台签名和真机验收。
+正式发布后在空目录运行 `gh release download v0.5.2 -R chaitin/SnapKit`，使用 `sha256sum --check SHA256SUMS`（macOS：`shasum -a 256 -c SHA256SUMS`）核对文件。校验和不能代替平台签名和真机验收。
 
 ## macOS 部署和双架构检查
 
@@ -73,7 +73,7 @@ export SNAPKIT_NATIVE_DIR=target/staging/native
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/sdk" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
   -e SNAPKIT_NATIVE_DIR -e LANG=C.UTF-8 snapkit-el8 bash -ec 'cargo test --locked --release --lib && sh scripts/build-node.sh'
 # 汇集四个平台回执、npm pack 完成后，在有 GNU readelf 的 Linux 上检查两个切片：
-python3 scripts/check-linux-abi.py target/release-files/chaitin-snapkit-0.5.1.tgz
+python3 scripts/check-linux-abi.py target/release-files/chaitin-snapkit-0.5.2.tgz
 ~~~
 
 在 x64 和 ARM64 上分别构建。门禁检查 ELF 架构、N-API 导出、DT_NEEDED、RPATH/RUNPATH、所有版本需求（含弱引用），限制 GLIBC ≤ 2.28、GLIBCXX ≤ 3.4.25、CXXABI ≤ 1.3.11 和 GCC ≤ 8.0.0。CI 再在不含编译器和开发库的 runtime 层执行 ldd -r 和 LD_BIND_NOW=1，加载安装后的真实 .node；新版桌面镜像通过 Xvfb 验证框选、编辑、PNG、取消和剪贴板，通过无头 Weston 与隔离模拟 Portal 验证请求和取消。不能把模拟授权当成实际录屏成功。
@@ -94,7 +94,7 @@ CI 在 Linux 聚合阶段直接读取 npm pack 的最终 tgz，检查 x64 DLL �
 python3 -m venv target/pe-check
 target/pe-check/bin/python -m pip install --only-binary=:all: --no-deps --require-hashes -r scripts/windows-pe-requirements.txt
 curl -fsSL -o target/sdk17763.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp.x64/10.0.17763.4/microsoft.windows.sdk.cpp.x64.10.0.17763.4.nupkg
-target/pe-check/bin/python scripts/check-windows-pe.py target/release-files/chaitin-snapkit-0.5.1.tgz target/sdk17763.nupkg
+target/pe-check/bin/python scripts/check-windows-pe.py target/release-files/chaitin-snapkit-0.5.2.tgz target/sdk17763.nupkg
 ~~~
 
 脚本固定微软 17763 x64 SDK 包的 SHA-256，读取 COFF 导入库，按 DLL 与函数名核对系统接口；不安装或分发 SDK。除单列的 ProcessPrng 及系统 UCRT 映射外，不接受未经核实的系统函数或序号。动态查找的接口与实际系统行为仍需实测。
@@ -104,7 +104,7 @@ target/pe-check/bin/python scripts/check-windows-pe.py target/release-files/chai
 在未安装 VC++ Redistributable 的 Windows x64 隔离桌面（优先 Server 2022，桌面体验）上，确认系统、宿主和模块目录都没有配套 VC++ DLL；不要删除系统文件。准备 Node 24.19.0 x64，在空目录放入 tgz 和 scripts/test-windows-sdk.cjs 的副本，执行：
 
 ~~~powershell
-npm install --prefix . --no-save --ignore-scripts --no-audit --no-fund ./chaitin-snapkit-0.5.1.tgz electron@44.1.1
+npm install --prefix . --no-save --ignore-scripts --no-audit --no-fund ./chaitin-snapkit-0.5.2.tgz electron@44.1.1
 node node_modules/electron/install.js
 node test-windows-sdk.cjs --node
 node node_modules/electron/cli.js test-windows-sdk.cjs --electron
@@ -112,6 +112,20 @@ node node_modules/electron/cli.js test-windows-sdk.cjs --electron --capture
 ~~~
 
 仅最后一行会真实取屏，限无敏感信息的测试桌面。按提示框选、缩放、添加标注并确认，第二次按 Esc。脚本检查 PNG 签名、尺寸和取消返回值，不保存截图。另在签名后的实际客户端复核录屏、停止、取消和本地 MP4 播放。记录系统版本、包摘要、进程退出码及测试结果。
+
+### Windows 多屏截图首帧
+
+在隔离的 Windows 图形桌面运行下列测试。第一项只显示三个合成窗口，不取屏；第二项需要至少两台扩展屏，走正式会话取屏、首帧提交、显示与取消路径；第三项会截图并发送模拟 DPI 变化通知，核对物理边界。
+
+~~~powershell
+cargo test --locked --release --lib windows_overlay_batch_preserves_physical_bounds_and_can_hide -- --ignored
+cargo test --locked --release --lib windows_session_reveals_only_after_all_first_frames -- --ignored
+cargo test --locked --release --test windows_dpi -- --ignored
+~~~
+
+实机使用 PerMonitorV2 宿主、至少两台扩展模式 4K 屏，分别选择 100%、150% 或 175% 缩放；测试副屏在左侧、不同刷新率和鼠标起点互换。冷启动、预热后各重复框选、跨屏切换、确认和 Esc，并检查启动中取消能否正常收回所有遮罩。
+
+可选：在启动 Electron utilityProcess 前让该进程继承 `SNAPKIT_TRACE=1`。多屏按同一 request 的 total_us 核对：所有屏幕 first_submit → 可选的 cursor_resubmit → first_frames_ready → reveal_begin → reveal_end → focus_requested → input_ready。等待时跨屏，只有旧屏和新屏需要重画；每屏编号沿用取帧时的顺序。一次请求只应显示一组窗口。等待期间取消、锁屏再解锁均不应恢复旧画面；再次主动截图应可用。计时只记录阶段、编号与耗时；Windows 的异步日志队列满时允许丢行。应用请求显示不等于显示器已同步刷新，请用外部高帧率录像检查是否有黑白过渡帧、先后变暗或位置跳变。
 
 ## Windows 单文件交互示例
 

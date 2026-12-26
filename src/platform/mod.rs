@@ -12,6 +12,8 @@ use crate::{Error, Result, Trace};
 pub(crate) mod portal;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{focus_overlay, hide_overlay, show_overlays};
 
 pub const MAX_PIXELS: u64 = 32_000_000;
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;

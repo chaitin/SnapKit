@@ -175,10 +175,10 @@ impl SnapKit {
         features: crate::LocalFeatures,
         _native: Option<std::time::Instant>,
     ) -> Result<PendingCapture> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let received = std::time::Instant::now();
         let (mut job, pending) = self.reserve(output)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         job.trace.embedded(job.serial, _native, received);
         job.actions = actions.to_vec();
         job.ui = ui;
@@ -440,6 +440,84 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "只在隔离的 Windows 扩展桌面运行，会实际取屏并显示遮罩"]
+    fn windows_session_reveals_only_after_all_first_frames() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+        // SAFETY: 仅查询当前虚拟桌面活动显示器的数量。
+        let count = unsafe { GetSystemMetrics(SM_CMONITORS) } as usize;
+        assert!(count >= 2, "需要至少两个独立输出");
+        let kit = SnapKit::new();
+        kit.init().unwrap();
+        for cancel_early in [true, false] {
+            // 和 start_with_features_at 一样直接提交真实 Job，保留计时记录而不输出日志。
+            let (mut job, pending) = kit.reserve(Output::Png).unwrap();
+            job.trace = Trace::new(true);
+            let trace = job.trace.clone();
+            backend::submit(job).unwrap();
+            if !cancel_early {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !trace
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.stage == "input_ready")
+                {
+                    assert!(Instant::now() < deadline, "未进入交互状态");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            assert!(kit.cancel());
+            assert!(matches!(pending.wait(), Err(Error::Cancelled)));
+            let events = trace.events.lock().unwrap();
+            let stages: Vec<_> = events.iter().map(|s| s.stage.as_str()).collect();
+            if cancel_early {
+                assert!(!stages.contains(&"reveal_begin"));
+                continue;
+            }
+            let order: Vec<_> = stages
+                .iter()
+                .copied()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "first_frames_ready" | "reveal_begin" | "reveal_end" | "input_ready"
+                    )
+                })
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    "first_frames_ready",
+                    "reveal_begin",
+                    "reveal_end",
+                    "input_ready"
+                ]
+            );
+            let ready = stages
+                .iter()
+                .position(|s| *s == "first_frames_ready")
+                .unwrap();
+            for i in 0..count {
+                let screen: Vec<_> = events[..ready]
+                    .iter()
+                    .filter(|s| s.screen == Some(i))
+                    .map(|s| s.stage.as_str())
+                    .collect();
+                assert!(screen.starts_with(&[
+                    "capture_start",
+                    "capture_end",
+                    "texture_queued",
+                    "first_submit"
+                ]));
+            }
+        }
+    }
+
     fn confirmed() -> Confirmed {
         Confirmed {
             frame: image::RgbaImage::from_pixel(80, 60, image::Rgba([17, 42, 180, 255])),
@@ -469,7 +547,8 @@ mod tests {
         assert!(matches!(b.reserve(Output::Png), Err(Error::Busy)));
         assert!(recording.control().cancel());
         assert!(!job.active());
-        job.complete(Err(Error::Cancelled), &mut None);
+        // 模拟首帧等待期间取消成功，随后 GPU 报错或超时。
+        job.complete(Err(Error::Capture), &mut None);
         assert!(matches!(b.reserve(Output::Png), Err(Error::Busy)));
         assert!(!recording.control().finished());
         release.send(()).unwrap();

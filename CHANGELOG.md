@@ -1,5 +1,11 @@
 # 变更记录
 
+## 0.5.2 · Windows 多屏截图启动优化
+
+- 多屏截图和录屏选区在所有屏幕首帧就绪后批量显示，减少高分辨率、混合缩放桌面上逐屏出现和重复调整窗口引起的闪烁。
+- 等待 GPU 时继续处理系统消息；显示前复核取消状态、桌面布局和鼠标所在屏。启动时跨屏只重画受影响的窗口，已接受的录屏取消不会被首帧超时覆盖。
+- Windows 增加可选的逐屏启动计时，详见[多屏首帧验收](docs/build.md#windows-多屏截图首帧)。Node 绑定仍为 API 5，升级时请整包替换。
+
 ## 0.5.1 · 三端原生兼容性修复
 
 - Windows x64 Node 模块及 OpenH264 静态链接 MSVC CRT，不再要求安装 VC++ Redistributable。发布前检查最终 npm 包内的 Windows PE 导入，并用 Node 和 Electron utilityProcess 验证初始化。

@@ -221,7 +221,19 @@ impl Job {
     }
     pub(crate) fn finish_recording(mut self, result: Result<RecordingResult>) {
         if let Some(request) = self.recording.take() {
-            request.control.state().done = true;
+            // 启动期间的取消和结束共用同一把锁。已接受的取消优先于稍后到达的
+            // 首帧错误或超时，但不覆盖开始录制后的成片、清理错误。
+            let mut state = request.control.state();
+            let result = if state.start.is_none()
+                && matches!(state.end, Some((_, None)))
+                && matches!(result, Err(Error::Capture))
+            {
+                Err(Error::Cancelled)
+            } else {
+                result
+            };
+            state.done = true;
+            drop(state);
             let tx = request.tx.clone();
             drop(request);
             drop(self);

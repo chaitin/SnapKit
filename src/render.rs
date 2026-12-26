@@ -79,6 +79,16 @@ impl Renderer {
         }
     }
 
+    // 此渲染器专属于截图线程。隐藏期间不绘制普通重绘事件，队列清空即本批首帧完成。
+    #[cfg(windows)]
+    pub fn first_frames_done(&self) -> Result<bool> {
+        let gpu = self.painter.render_state().ok_or(Error::Unavailable)?;
+        gpu.device
+            .poll(wgpu::PollType::Poll)
+            .map(|status| status.is_queue_empty())
+            .map_err(|_| Error::Capture)
+    }
+
     // 直接上传抓屏缓冲，不经 ColorImage、PNG 或预览窗口回读。
     pub fn upload(&mut self, image: &RgbaImage) -> Result<TextureId> {
         let gpu = self.painter.render_state().ok_or(Error::Unavailable)?;
