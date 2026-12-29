@@ -52,6 +52,10 @@ with tempfile.TemporaryDirectory() as work:
             else:
                 act('key','Return')
                 bar=act('search','--onlyvisible','--sync','--name','SnapKit Recording').splitlines()[0]
+                # 按浮条实际宽高换算逻辑位置；原“放弃”位置在确认态必须变为“继续录制”。
+                geom=dict(line.split('=',1) for line in act('getwindowgeometry','--shell',bar).decode().splitlines())
+                def press(x,*args):
+                    act('mousemove','--window',bar,str(round(x*int(geom['WIDTH'])/336)),str(int(geom['HEIGHT'])//2),'click',*args,'1')
                 assert not path.exists()
                 if mode=='conflict':path.write_bytes(b'keep')
                 if mode!='limit':
@@ -64,14 +68,14 @@ with tempfile.TemporaryDirectory() as work:
                     elif mode=='offline':bus.release_name(service)
                     elif mode in ('discard','doubleclick','tall'):
                         if mode=='doubleclick':
-                            act('mousemove','--window',bar,'260','20','click','--repeat','2','--delay','10','1')
+                            press(296,'--repeat','2','--delay','10')
                             # 同一位置重复单击不能丢弃，仍可正常结束并保存。
                             act('search','--sync','--onlyvisible','--name','SnapKit Recording')
                         else:
-                            act('mousemove','--window',bar,'260','20','click','1')
+                            press(296)
                             act('search','--sync','--onlyvisible','--name','SnapKit Confirm Discard')
-                        act('mousemove','--window',bar,'176','20','click','1')
-                    else:act('mousemove','--window',bar,'176','20','click','1')
+                        press(204)
+                    else:press(204)
             output=p.communicate(timeout=18)[0]
             if mode=='conflict':assert p.returncode and path.read_bytes()==b'keep'
             elif mode in ('cancel','countdown','discard','tall','lock','offline'):assert not p.returncode and not path.exists()

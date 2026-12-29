@@ -46,7 +46,7 @@ pub(super) fn id(size: f32, bold: bool) -> FontId {
 }
 
 // 不能把数据库为粗体请求返回的最近常规字形当作真粗体；TTC 的索引也不能省略。
-fn select(db: &Database, cjk: bool, bold: bool) -> Option<FontData> {
+pub(crate) fn select(db: &Database, cjk: bool, bold: bool) -> Option<FontData> {
     let names = if cjk { CJK } else { LATIN };
     let rank = |face: &FaceInfo| {
         let weight = face.weight.0;

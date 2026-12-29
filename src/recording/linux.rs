@@ -1,5 +1,9 @@
 //! X11 直接取目标矩形；Wayland 的预览和录像共用一次 ScreenCast 授权。
 //! 区域外能放下控制条时使用独立窗口；否则使用桌面状态项。
+use super::strip::{
+    Action,
+    paint::{indicator, warning},
+};
 use super::*;
 use ksni::blocking::TrayMethods;
 use x11rb::{
@@ -38,24 +42,17 @@ impl ksni::Tray for Indicator {
     fn title(&self) -> String {
         self.text.clone()
     }
-    fn icon_name(&self) -> String {
-        if self.area.is_some() {
-            String::new()
-        } else {
-            "media-record".into()
-        }
-    }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         if let Some((region, size)) = self.area {
-            return vec![area_icon(region, size, 32)];
+            return vec![area_icon(region, size, 32, self.phase)];
         }
-        // 某些主题没有 media-record；始终提供可见的备用图标。
+        let dot = (indicator(self.phase) | 0xff000000).to_be_bytes();
         let mut data = Vec::with_capacity(24 * 24 * 4);
         for y in 0..24 {
             for x in 0..24 {
                 let radius = (x * 2 - 23) * (x * 2 - 23) + (y * 2 - 23) * (y * 2 - 23);
                 data.extend_from_slice(if radius <= 324 {
-                    &[255, 223, 54, 67]
+                    &dot
                 } else if radius <= 441 {
                     &[255, 255, 255, 255]
                 } else {
@@ -78,12 +75,18 @@ impl ksni::Tray for Indicator {
             title: self.text.clone(),
             icon_pixmap: self
                 .area
-                .map(|(r, size)| vec![area_icon(r, size, 128)])
+                .map(|(r, size)| vec![area_icon(r, size, 128, self.phase)])
                 .unwrap_or_default(),
-            description: if self.zh {
-                "单击结束并保存"
-            } else {
-                "Click to stop and save"
+            description: match self.phase {
+                Phase::Live => {
+                    if self.zh {
+                        "单击结束并保存"
+                    } else {
+                        "Click to stop and save"
+                    }
+                }
+                Phase::Preparing => Action::Cancel.title(self.zh),
+                Phase::Saving => "",
             }
             .into(),
             ..Default::default()
@@ -105,55 +108,39 @@ impl ksni::Tray for Indicator {
             return Vec::new();
         }
         use ksni::menu::StandardItem;
-        let tr = |a: &str, b: &str| if self.zh { a.to_owned() } else { b.to_owned() };
-        vec![
+        // ksni 保留同布局菜单项的 ID，不能用“确认放弃”原位替换“保存”的回调。
+        let items = Action::ALL.map(|action| {
+            let visible = action.visible(self.phase, self.asking);
             StandardItem {
-                label: self.text.clone(),
+                label: action.title(self.zh).to_owned(),
+                visible,
+                enabled: visible,
+                activate: Box::new(move |s: &mut Self| {
+                    action.apply(s.phase, &mut s.asking, &s.control)
+                }),
+                ..Default::default()
+            }
+            .into()
+        });
+        let mut menu = vec![
+            StandardItem {
+                label: if self.asking {
+                    format!("{} · {}", self.text, warning(self.zh))
+                } else {
+                    self.text.clone()
+                },
                 enabled: false,
                 ..Default::default()
             }
             .into(),
-            StandardItem {
-                label: if self.asking {
-                    tr("继续录制", "Continue")
-                } else {
-                    tr("结束并保存", "Stop & save")
-                },
-                enabled: self.phase == Phase::Live,
-                activate: Box::new(|s: &mut Self| {
-                    if s.asking {
-                        s.asking = false;
-                    } else {
-                        s.control.stop();
-                    }
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: if self.asking {
-                    tr("确认放弃", "Discard?")
-                } else if self.phase == Phase::Live {
-                    tr("放弃…", "Discard…")
-                } else {
-                    tr("取消", "Cancel")
-                },
-                enabled: self.phase != Phase::Saving,
-                activate: Box::new(|s: &mut Self| {
-                    if s.asking || s.phase == Phase::Preparing {
-                        s.control.cancel();
-                    } else {
-                        s.asking = true;
-                    }
-                }),
-                ..Default::default()
-            }
-            .into(),
-        ]
+        ];
+        menu.extend(items);
+        menu
     }
 }
 // Portal 不提供安全的绝对坐标浮层。只画授权来源内的相对边界，不向状态区发送屏幕像素。
-fn area_icon(r: Region, (w, h): Size, side: u32) -> ksni::Icon {
+fn area_icon(r: Region, (w, h): Size, side: u32, phase: Phase) -> ksni::Icon {
+    let fill = (0xff000000 | indicator(phase)).to_be_bytes();
     let scale = (side - 4) as f64 / w.max(h) as f64;
     let x0 = (side - (w as f64 * scale).round() as u32) / 2;
     let y0 = (side - (h as f64 * scale).round() as u32) / 2;
@@ -169,7 +156,7 @@ fn area_icon(r: Region, (w, h): Size, side: u32) -> ksni::Icon {
                 if inside && (i == x || j == y || i == right || j == bottom) {
                     &[255, 255, 255, 255]
                 } else if inside {
-                    &[255, 240, 56, 70]
+                    &fill
                 } else if frame {
                     &[255, 50, 55, 62]
                 } else {
@@ -396,7 +383,7 @@ impl Source {
         };
         let bar = x
             .as_ref()
-            .map(|x| bar::Bar::new(x, region))
+            .map(|x| bar::Bar::new(x, region, request.options.locale == Locale::ZhCn))
             .transpose()?
             .flatten();
         let tray = if bar.is_none() {
@@ -470,7 +457,7 @@ impl Source {
             }
         }
         if let (Some(bar), Some(x)) = (&mut self.bar, &self.x) {
-            return bar.update(x, control, status);
+            return bar.update(x, self.region, control, status);
         }
         if self.previous != Some(status) {
             self.previous = Some(status);
@@ -494,6 +481,9 @@ impl Source {
                         s.text += &format!(" · {}×{} @ {},{}", r.width, r.height, r.x, r.y);
                     }
                     s.phase = phase;
+                    if phase != Phase::Live {
+                        s.asking = false;
+                    }
                 })
                 .ok_or(Error::Unavailable)?;
         }
@@ -523,6 +513,57 @@ impl Drop for Source {
             tray.shutdown().wait();
         }
     }
+}
+
+#[test]
+fn wayland_menu_keeps_the_original_discard_position_safe() {
+    use ksni::{MenuItem, Tray};
+    let control = RecordingControl::default();
+    control.state().start = Some(Instant::now());
+    let mut item = Indicator {
+        control: control.clone(),
+        direct: false,
+        area: None,
+        text: "● 00:15".to_owned(),
+        asking: false,
+        phase: Phase::Live,
+        zh: true,
+    };
+    let entry = |s: &Indicator, title: &str| {
+        s.menu()
+            .into_iter()
+            .enumerate()
+            .find_map(|(id, item)| match item {
+                MenuItem::Standard(e) if e.visible && e.enabled && e.label == title => {
+                    Some((id, e))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let click = |s: &mut Indicator, title: &str| {
+        let (_, entry) = entry(s, title);
+        (entry.activate)(s);
+    };
+    let save_id = entry(&item, "结束并保存").0;
+    let ask_id = entry(&item, "放弃…").0;
+    click(&mut item, "放弃…");
+    // 模拟 ksni 以缓存的旧 ID 查找最新菜单回调，不只是调用旧闭包。
+    for id in [save_id, ask_id] {
+        let MenuItem::Standard(old) = item.menu().remove(id) else {
+            panic!()
+        };
+        (old.activate)(&mut item);
+        assert!(
+            item.asking && control.state().end.is_none(),
+            "旧菜单事件改变了录屏状态"
+        );
+    }
+    click(&mut item, "继续录制");
+    assert!(control.state().end.is_none());
+    click(&mut item, "放弃…");
+    click(&mut item, "确认放弃");
+    assert!(matches!(control.state().end, Some((_, None))));
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! X11 不能把指定窗口从根窗口像素中排除。只在确认矩形外有足够空间时创建控制条。
 use super::*;
+use crate::recording::strip::{Action, Strip, paint::BG};
 use x11rb::{
     COPY_FROM_PARENT,
     protocol::{
@@ -12,55 +13,168 @@ use x11rb::{
     },
     wrapper::ConnectionExt as _,
 };
-const W: u16 = 320;
-const H: u16 = 40;
+mod paint;
+
+// 只能在目标显示器的选区外放置。上下两侧不足时尝试左右，整屏使用状态区。
+fn placement((w, h): Size, r: Region, view: Strip) -> Option<(u32, u32)> {
+    view.outside(r, (0, 0, w as i32, h as i32))
+        .map(|(x, y)| (x as u32, y as u32))
+}
+
+fn pill(width: u16, height: u16) -> Vec<Rectangle> {
+    let radius = f64::from(height) / 2.;
+    (0..height)
+        .map(|row| {
+            let y = f64::from(row) + 0.5 - radius;
+            let inset = (radius - (radius * radius - y * y).sqrt()).round() as u16;
+            Rectangle {
+                x: inset as i16,
+                y: row as i16,
+                width: width - 2 * inset,
+                height: 1,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn scaled_bar_never_overlaps_selection_or_full_screen() {
+    let size = (1920, 1080);
+    let full = Region {
+        x: 0,
+        y: 0,
+        width: size.0,
+        height: size.1,
+    };
+    for dpi in [87, 96, 120, 144, 192, 288, 384] {
+        let view = Strip {
+            status: RecordingStatus::STARTING,
+            zh: false,
+            asking: false,
+            dpi,
+        };
+        let (w, h) = view.size();
+        assert_eq!(placement(size, full, view), None);
+        let (_, top) = placement(
+            size,
+            Region {
+                y: 400,
+                height: 680,
+                ..full
+            },
+            view,
+        )
+        .unwrap();
+        assert!(top + h as u32 <= 398);
+        let (left, top) = placement(size, Region { width: 420, ..full }, view).unwrap();
+        assert!(left >= 422 && left + w as u32 <= size.0 && top + h as u32 <= size.1);
+    }
+}
+
+// 与取帧共用一条 X11 连接，按完整请求序号判定按下时可见的动作，不能截断为 u16。
+#[derive(Default)]
+struct Drawn {
+    live: Option<u64>,
+    confirm: Option<u64>,
+}
+
+impl Drawn {
+    fn press(&self, mut view: Strip, seq: u64, x: i32, y: i32) -> Option<Action> {
+        if view.status.phase == Phase::Live && self.live.is_none_or(|first| seq < first) {
+            view.status = RecordingStatus::STARTING;
+        }
+        view.hit(x, y)
+            .filter(|a| *a != Action::Confirm || self.confirm.is_some_and(|first| seq >= first))
+    }
+}
+
+#[test]
+fn clicks_follow_the_drawn_frame_even_across_sequence_wrap() {
+    let mut view = Strip {
+        status: RecordingStatus::live(Duration::ZERO, None),
+        zh: true,
+        asking: false,
+        dpi: 96,
+    };
+    let mut drawn = Drawn::default();
+    assert_eq!(drawn.press(view, 20, 263, 22), Some(Action::Cancel));
+    drawn.live = Some(21);
+    assert_eq!(drawn.press(view, 20, 263, 22), Some(Action::Cancel));
+    assert_eq!(drawn.press(view, 21, 263, 22), Some(Action::Save));
+    view.asking = true;
+    assert_eq!(drawn.press(view, 22, 204, 22), None);
+    drawn.confirm = Some(65540);
+    assert_eq!(drawn.press(view, 4, 204, 22), None);
+    assert_eq!(drawn.press(view, 65539, 204, 22), None);
+    for delta in [0, 32768, 65535, 65536, 100000] {
+        assert_eq!(
+            drawn.press(view, 65540 + delta, 204, 22),
+            Some(Action::Confirm)
+        );
+    }
+}
+
 pub(super) struct Bar {
     window: u32,
     gc: u32,
-    asking: bool,
-    confirm_drawn: Option<u16>,
-    confirm_down: bool,
-    previous: Option<RecordingStatus>,
+    depth: u8,
+    view: Strip,
+    raster: paint::Raster,
+    hot: Option<Action>,
+    down: Option<Action>,
+    drag: Option<(i16, i16)>,
+    drawn: Drawn,
 }
 impl Bar {
-    pub fn new(x: &X11, r: Region) -> Result<Option<Self>> {
-        let (w, h) = x.display.size;
-        if w < u32::from(W) || h < u32::from(H) {
-            return Ok(None);
-        }
-        let margin = u32::from(H) + 12;
-        let center_x = (r.x + r.width / 2)
-            .saturating_sub(u32::from(W) / 2)
-            .min(w - u32::from(W));
-        let center_y = (r.y + r.height / 2)
-            .saturating_sub(u32::from(H) / 2)
-            .min(h - u32::from(H));
-        let (left, top) = if r.y >= margin {
-            (center_x, r.y - margin)
-        } else if r.y + r.height + margin <= h {
-            (center_x, r.y + r.height + 12)
-        } else if r.x >= u32::from(W) + 12 {
-            (r.x - u32::from(W) - 12, center_y)
-        } else if r.x + r.width + u32::from(W) + 12 <= w {
-            (r.x + r.width + 12, center_y)
-        } else {
+    pub fn new(x: &X11, r: Region, zh: bool) -> Result<Option<Self>> {
+        let dpi = (96. * x.display.scale).round().clamp(96., 384.) as u32;
+        // 窄边优先保留可点击入口。最低档高度 40，兼容以前刚好能放下旧条的空间。
+        let Some((mut view, (left, top))) = [dpi, 96, 87].into_iter().find_map(|dpi| {
+            let view = Strip {
+                status: RecordingStatus::STARTING,
+                zh,
+                asking: false,
+                dpi,
+            };
+            placement(x.display.size, r, view).map(|pos| (view, pos))
+        }) else {
             return Ok(None);
         };
+        let c = &x.connection;
+        let setup = c.setup();
+        let depth = setup
+            .roots
+            .iter()
+            .find(|screen| screen.root == x.root)
+            .ok_or(Error::Unavailable)?
+            .root_depth;
+        if setup.image_byte_order != x11rb::protocol::xproto::ImageOrder::LSB_FIRST
+            || !setup
+                .pixmap_formats
+                .iter()
+                .any(|f| f.depth == depth && f.bits_per_pixel == 32)
+        {
+            return Err(Error::Unavailable);
+        }
+        let raster = paint::Raster::new(&mut view)?;
+        let (width, height) = view.size();
+        let (width, height) = (width as u16, height as u16);
         let cx = (x.display.origin.0 + left as i32)
             .try_into()
             .map_err(|_| Error::Unavailable)?;
         let cy = (x.display.origin.1 + top as i32)
             .try_into()
             .map_err(|_| Error::Unavailable)?;
-        let c = &x.connection;
         let window = c.generate_id().map_err(|_| Error::Unavailable)?;
         let gc = c.generate_id().map_err(|_| Error::Unavailable)?;
         let attrs = CreateWindowAux::new()
             .override_redirect(1)
-            .background_pixel(0x19212b)
+            .background_pixel(BG)
             .event_mask(
                 EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION
+                    | EventMask::LEAVE_WINDOW
                     | EventMask::EXPOSURE
                     | EventMask::STRUCTURE_NOTIFY,
             );
@@ -70,8 +184,8 @@ impl Bar {
             x.root,
             cx,
             cy,
-            W,
-            H,
+            width,
+            height,
             0,
             WindowClass::INPUT_OUTPUT,
             COPY_FROM_PARENT,
@@ -80,150 +194,72 @@ impl Bar {
         .map_err(|_| Error::Unavailable)?
         .check()
         .map_err(|_| Error::Unavailable)?;
-        c.change_property8(
-            PropMode::REPLACE,
+        c.shape_rectangles(
+            SO::SET,
+            SK::BOUNDING,
+            ClipOrdering::Y_SORTED,
             window,
-            AtomEnum::WM_NAME,
-            AtomEnum::STRING,
-            b"SnapKit Recording",
-        )
-        .map_err(|_| Error::Unavailable)?;
-        c.create_gc(
-            gc,
-            window,
-            &CreateGCAux::new().foreground(0xffffff).background(0x19212b),
+            0,
+            0,
+            &pill(width, height),
         )
         .map_err(|_| Error::Unavailable)?
         .check()
         .map_err(|_| Error::Unavailable)?;
+        c.create_gc(gc, window, &CreateGCAux::new())
+            .map_err(|_| Error::Unavailable)?
+            .check()
+            .map_err(|_| Error::Unavailable)?;
+        let mut bar = Self {
+            window,
+            gc,
+            depth,
+            view,
+            raster,
+            hot: None,
+            down: None,
+            drag: None,
+            drawn: Drawn::default(),
+        };
         c.map_window(window)
             .map_err(|_| Error::Unavailable)?
             .check()
             .map_err(|_| Error::Unavailable)?;
-        Ok(Some(Self {
-            window,
-            gc,
-            asking: false,
-            confirm_drawn: None,
-            confirm_down: false,
-            previous: None,
-        }))
+        bar.draw(x)?;
+        Ok(Some(bar))
     }
-    pub fn update(
-        &mut self,
-        x: &X11,
-        control: &RecordingControl,
-        status: RecordingStatus,
-    ) -> Result<()> {
-        let phase = status.phase;
-        let live = phase == Phase::Live;
+
+    fn draw(&mut self, x: &X11) -> Result<()> {
         let c = &x.connection;
-        while let Some(event) = c.poll_for_event().map_err(|_| Error::Capture)? {
-            match event {
-                Event::Expose(_) => self.previous = None,
-                Event::UnmapNotify(_) | Event::DestroyNotify(_) | Event::Error(_) => {
-                    return Err(Error::Capture);
-                }
-                Event::ButtonPress(e) if e.detail == 1 && e.event == self.window => {
-                    // 只有服务器已经处理确认界面的绘制请求后，新的按下才可确认。
-                    self.confirm_down = self.asking
-                        && (136..=224).contains(&e.event_x)
-                        && self
-                            .confirm_drawn
-                            .is_some_and(|seq| e.sequence.wrapping_sub(seq) < 0x8000);
-                }
-                Event::ButtonRelease(e)
-                    if phase != Phase::Saving
-                        && e.detail == 1
-                        && e.event == self.window
-                        && (0..H as i16).contains(&e.event_y) =>
-                {
-                    match e.event_x {
-                        136..=224 if live && !self.asking => {
-                            control.stop();
-                        }
-                        136..=224 if live && self.confirm_down => {
-                            control.cancel();
-                        }
-                        225..=319 if !live => {
-                            control.cancel();
-                        }
-                        225..=319 => {
-                            self.asking = !self.asking;
-                            self.confirm_drawn = None;
-                        }
-                        _ => {}
-                    }
-                    self.confirm_down = false;
-                    self.previous = None;
-                }
-                _ => {}
-            }
-        }
-        if self.previous == Some(status) {
-            return Ok(());
-        }
-        self.previous = Some(status);
         c.configure_window(
             self.window,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         )
         .map_err(|_| Error::Capture)?;
-        c.clear_area(false, self.window, 0, 0, 0, 0)
+        let (width, _) = self.view.size();
+        let pixels = self.raster.render(self.view, self.hot, self.down);
+        // 不依赖 BIG-REQUESTS；高 DPI 时整张位图可能超过单个 X11 请求的长度限制。
+        let stride = width as usize * 4;
+        let rows = (usize::from(c.setup().maximum_request_length) * 4).saturating_sub(24) / stride;
+        if rows == 0 {
+            return Err(Error::Unavailable);
+        }
+        for (i, chunk) in pixels.chunks(rows * stride).enumerate() {
+            c.put_image(
+                ImageFormat::Z_PIXMAP,
+                self.window,
+                self.gc,
+                width as u16,
+                (chunk.len() / stride) as u16,
+                0,
+                (i * rows) as i16,
+                0,
+                self.depth,
+                chunk,
+            )
             .map_err(|_| Error::Capture)?;
-        let status = status.x11_label();
-        if phase == Phase::Saving {
-            c.image_text8(self.window, self.gc, 10, 24, status.as_bytes())
-                .map_err(|_| Error::Capture)?;
-            return c.flush().map_err(|_| Error::Capture);
         }
-        // X11 核心字体只接受单字节字符；不依赖桌面上另装 CJK 字体。
-        for (at, label) in [
-            (10, status.as_str()),
-            (
-                150,
-                if self.asking {
-                    "Discard?"
-                } else if live {
-                    "Stop & save"
-                } else {
-                    ""
-                },
-            ),
-            (
-                240,
-                if self.asking {
-                    "Continue"
-                } else if live {
-                    "Discard..."
-                } else {
-                    "Cancel"
-                },
-            ),
-        ] {
-            c.image_text8(self.window, self.gc, at, 24, label.as_bytes())
-                .map_err(|_| Error::Capture)?;
-        }
-        c.poly_rectangle(
-            self.window,
-            self.gc,
-            &[
-                Rectangle {
-                    x: 136,
-                    y: 4,
-                    width: 88,
-                    height: 31,
-                },
-                Rectangle {
-                    x: 229,
-                    y: 4,
-                    width: 85,
-                    height: 31,
-                },
-            ],
-        )
-        .map_err(|_| Error::Capture)?;
-        let title: &[u8] = if self.asking {
+        let title: &[u8] = if self.view.asking {
             b"SnapKit Confirm Discard"
         } else {
             b"SnapKit Recording"
@@ -237,10 +273,99 @@ impl Bar {
                 title,
             )
             .map_err(|_| Error::Capture)?;
-        if self.asking {
-            self.confirm_drawn = Some(painted.sequence_number() as u16);
+        if self.view.status.phase == Phase::Live {
+            self.drawn.live.get_or_insert(painted.sequence_number());
+        }
+        if self.view.asking {
+            self.drawn.confirm.get_or_insert(painted.sequence_number());
+        } else {
+            self.drawn.confirm = None;
         }
         c.flush().map_err(|_| Error::Capture)
+    }
+
+    pub fn update(
+        &mut self,
+        x: &X11,
+        region: Region,
+        control: &RecordingControl,
+        status: RecordingStatus,
+    ) -> Result<()> {
+        let previous = (self.view, self.hot, self.down);
+        self.view.status = status;
+        if status.phase != Phase::Live {
+            self.view.asking = false;
+        }
+        let mut exposed = false;
+        let c = &x.connection;
+        while let Some((event, seq)) = c
+            .poll_for_event_with_sequence()
+            .map_err(|_| Error::Capture)?
+        {
+            match event {
+                Event::Expose(_) => exposed = true,
+                Event::UnmapNotify(_) | Event::DestroyNotify(_) | Event::Error(_) => {
+                    return Err(Error::Capture);
+                }
+                Event::LeaveNotify(_) => self.hot = None,
+                Event::MotionNotify(e) if e.event == self.window => {
+                    self.hot = self.view.hit(e.event_x.into(), e.event_y.into());
+                    if let Some((dx, dy)) = self.drag {
+                        let (w, h) = self.view.size();
+                        let d = &x.display;
+                        let left = (i32::from(e.root_x) - i32::from(dx) - d.origin.0)
+                            .clamp(0, d.size.0 as i32 - w);
+                        let top = (i32::from(e.root_y) - i32::from(dy) - d.origin.1)
+                            .clamp(0, d.size.1 as i32 - h);
+                        // 移动只能落在选区外，连边线也留出两像素。
+                        if left + w + 2 <= region.x as i32
+                            || left >= (region.x + region.width) as i32 + 2
+                            || top + h + 2 <= region.y as i32
+                            || top >= (region.y + region.height) as i32 + 2
+                        {
+                            c.configure_window(
+                                self.window,
+                                &ConfigureWindowAux::new()
+                                    .x(left + d.origin.0)
+                                    .y(top + d.origin.1),
+                            )
+                            .map_err(|_| Error::Capture)?;
+                            c.flush().map_err(|_| Error::Capture)?;
+                        }
+                    }
+                }
+                Event::ButtonPress(e) if e.event == self.window && e.detail == 1 => {
+                    self.down =
+                        self.drawn
+                            .press(self.view, seq, e.event_x.into(), e.event_y.into());
+                    self.hot = self.down;
+                    self.drag = (i32::from(e.event_x) < self.view.divider())
+                        .then_some((e.event_x, e.event_y));
+                }
+                Event::ButtonRelease(e) if e.event == self.window && e.detail == 1 => {
+                    self.drag = None;
+                    self.hot = self.view.hit(e.event_x.into(), e.event_y.into());
+                    // 在首帧之前按住取消、之后松开时，仍按原取消按钮的边界命中。
+                    let mut pressed_view = self.view;
+                    if self.down == Some(Action::Cancel) && status.phase != Phase::Saving {
+                        pressed_view.status = RecordingStatus::STARTING;
+                    }
+                    let release = pressed_view.hit(e.event_x.into(), e.event_y.into());
+                    if let Some(action) = self.down.take().filter(|a| Some(*a) == release) {
+                        action.apply(pressed_view.status.phase, &mut self.view.asking, control);
+                        if matches!(action, Action::Ask | Action::Resume) {
+                            self.drawn.confirm = None;
+                            self.hot = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if exposed || previous != (self.view, self.hot, self.down) {
+            self.draw(x)?;
+        }
+        Ok(())
     }
 }
 

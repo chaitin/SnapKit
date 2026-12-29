@@ -2,16 +2,22 @@
 use super::*;
 use windows_sys::Win32::Foundation::RECT;
 
-fn constrain(rect: &mut RECT) -> bool {
+pub(super) fn work_area(rect: &RECT) -> Result<RECT> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: 输入是本线程的屏幕坐标，info 在整个调用期间可写。
     if unsafe { GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &mut info) } == 0 {
-        return false;
+        return Err(Error::Capture);
     }
-    let area = info.rcWork;
+    Ok(info.rcWork)
+}
+
+fn constrain(rect: &mut RECT) -> bool {
+    let Ok(area) = work_area(rect) else {
+        return false;
+    };
     let size = (rect.right - rect.left, rect.bottom - rect.top);
     let Some((x, y)) = crate::recording::clamp_bar(
         (rect.left, rect.top),
@@ -29,27 +35,38 @@ fn constrain(rect: &mut RECT) -> bool {
     true
 }
 
-pub(super) fn keep_visible(hwnd: HWND) -> Result<()> {
+/// 先按目标屏的工作区限制缩放，再一次性归位和调整大小。极窄的副屏则退回起始屏。
+pub(super) fn fit_window(hwnd: HWND, home: &RECT, view: &mut strip::Strip) -> Result<()> {
     let mut rect = RECT::default();
     // SAFETY: hwnd 是当前线程创建并持有的控制条。调整时不激活窗口、不改变层级。
     unsafe {
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return Err(Error::Capture);
         }
-        let previous = (rect.left, rect.top);
-        if !constrain(&mut rect) {
-            return Err(Error::Unavailable);
+        let mut area = work_area(&rect)?;
+        let mut origin = (rect.left, rect.top);
+        if !view.fit_dpi(area.right - area.left, area.bottom - area.top) {
+            area = work_area(home)?;
+            origin = (home.left, home.top);
+            if !view.fit_dpi(area.right - area.left, area.bottom - area.top) {
+                return Err(Error::Unavailable);
+            }
         }
-        if previous != (rect.left, rect.top)
-            && SetWindowPos(
-                hwnd,
-                null_mut(),
+        let (w, h) = view.size();
+        let (x, y) = crate::recording::clamp_bar(
+            origin,
+            (w, h),
+            (area.left, area.top, area.right, area.bottom),
+        )
+        .ok_or(Error::Unavailable)?;
+        if (x, y, w, h)
+            != (
                 rect.left,
                 rect.top,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-            ) == 0
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            )
+            && SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) == 0
         {
             return Err(Error::Capture);
         }

@@ -19,9 +19,11 @@ mod movie;
 mod status;
 #[cfg(target_os = "macos")]
 use macos as desktop;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", test))]
 use status::Phase;
 use status::RecordingStatus;
+#[cfg(any(windows, target_os = "linux", test))]
+mod strip;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

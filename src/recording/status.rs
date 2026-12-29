@@ -49,36 +49,49 @@ impl RecordingStatus {
     }
 }
 
-// Windows 和 Linux 托盘使用 Unicode；X11 核心字体只能绘制单字节字符。
+// Win32、X11 和桌面状态项的计时口径一致，不解析带样式的字符串。
 #[cfg(any(windows, target_os = "linux", test))]
 impl RecordingStatus {
-    fn clock(self, prefix: &str) -> String {
-        let secs = self.elapsed_secs;
-        let mut text = format!("{prefix} {:02}:{:02}", secs / 60, secs % 60);
-        if self.limit_secs != 0 {
-            text += &format!(" / {}s", self.limit_secs);
+    // 与浮条上的已录时间、上限使用同一秒刻度。到限仍由录制循环按毫秒处理。
+    pub fn confirm_clock(self, zh: bool) -> String {
+        let (elapsed, _) = self.strip_text(zh);
+        if self.limit_secs == 0 {
+            return elapsed;
         }
-        text
+        let left = self.limit_secs.saturating_sub(self.elapsed_secs);
+        let remaining = format!("{:02}:{:02}", left / 60, left % 60);
+        if zh {
+            format!("{elapsed}  剩 {remaining}")
+        } else {
+            format!("{elapsed}  {remaining} left")
+        }
     }
 
-    pub fn label(self, zh: bool) -> String {
-        match self.phase {
-            Phase::Live => self.clock("●"),
-            Phase::Preparing if self.countdown_secs != 0 => format!("{}…", self.countdown_secs),
+    pub fn strip_text(self, zh: bool) -> (String, Option<String>) {
+        let time = |t: u64| format!("{:02}:{:02}", t / 60, t % 60);
+        let text = match self.phase {
+            Phase::Live => time(self.elapsed_secs),
+            Phase::Preparing if self.countdown_secs != 0 => {
+                let secs = self.countdown_secs;
+                if zh {
+                    format!("{secs} 秒后开始")
+                } else {
+                    format!("Starts in {secs}s")
+                }
+            }
             Phase::Preparing => if zh { "正在启动…" } else { "Starting…" }.into(),
             Phase::Saving => if zh { "正在保存…" } else { "Saving…" }.into(),
-        }
+        };
+        (text, (self.limit_secs != 0).then(|| time(self.limit_secs)))
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub fn x11_label(self) -> String {
-        match self.phase {
-            Phase::Live => self.clock("REC"),
-            Phase::Preparing if self.countdown_secs != 0 => {
-                format!("Ready {}", self.countdown_secs)
-            }
-            Phase::Preparing => "Starting...".into(),
-            Phase::Saving => "Saving...".into(),
+    pub fn label(self, zh: bool) -> String {
+        let (text, limit) = self.strip_text(zh);
+        match (self.phase, limit) {
+            (Phase::Live, Some(limit)) => format!("● {text} / {limit}"),
+            (Phase::Live, None) => format!("● {text}"),
+            _ => text,
         }
     }
 }
@@ -91,19 +104,30 @@ mod tests {
     fn status_is_not_derived_from_localized_text() {
         let wait = RecordingStatus::countdown(Duration::from_millis(2350));
         assert_eq!(wait.countdown_secs, 3);
-        assert_eq!(wait.x11_label(), "Ready 3");
-        assert_eq!(wait.label(true), "3…");
+        assert_eq!(wait.label(true), "3 秒后开始");
+        assert_eq!(wait.strip_text(false).0, "Starts in 3s");
         assert_eq!(RecordingStatus::STARTING.label(false), "Starting…");
         assert_eq!(RecordingStatus::STARTING.label(true), "正在启动…");
         let live = RecordingStatus::live(Duration::from_millis(61_999), Some(65_001));
-        assert_eq!(live.label(true), "● 01:01 / 66s");
-        assert_eq!(live.x11_label(), "REC 01:01 / 66s");
+        assert_eq!(live.label(true), "● 01:01 / 01:06");
         assert_eq!(
             RecordingStatus::live(Duration::ZERO, None).label(false),
             "● 00:00"
         );
-        assert_eq!(RecordingStatus::SAVING.x11_label(), "Saving...");
+        assert_eq!(RecordingStatus::SAVING.label(false), "Saving…");
         assert_eq!(RecordingStatus::SAVING.label(true), "正在保存…");
+    }
+
+    #[test]
+    fn confirmation_keeps_the_clock_and_shows_time_left() {
+        let live = |ms| RecordingStatus::live(Duration::from_millis(ms), Some(10_000));
+        assert_eq!(live(9000).confirm_clock(true), "00:09  剩 00:01");
+        assert_eq!(live(9999).confirm_clock(false), "00:09  00:01 left");
+        assert_eq!(live(11000).confirm_clock(true), "00:11  剩 00:00");
+        assert_eq!(
+            RecordingStatus::live(Duration::from_secs(18), None).confirm_clock(true),
+            "00:18"
+        );
     }
 
     #[test]
