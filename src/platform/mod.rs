@@ -8,6 +8,8 @@ use xcap::Monitor;
 
 use crate::{Error, Result, Trace};
 
+#[cfg(windows)]
+pub(crate) mod dxgi;
 #[cfg(target_os = "linux")]
 pub(crate) mod portal;
 #[cfg(windows)]

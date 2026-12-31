@@ -1,6 +1,6 @@
 [package]
 name = "snapkit"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 description = "进程内原生交互截图、标注与无声录屏 SDK"
 include = ["Cargo.toml", "Cargo.lock", "build.rs", "src/**", "macos/deployment-targets", "macos/panel.m", "macos/scroll.inc", "macos/record.m", "macos/recording/*.h", "macos/recording/*.m", "README.md", "tests/fixtures/weights-test.ttc", "tests/fixtures/OFL.txt", "examples/library.rs"]
@@ -57,6 +57,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWork
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSDistributedNotificationCenter", "NSNotification", "NSOperation", "NSString", "block2"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
 windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -3569,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "snapkit"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -3598,6 +3598,7 @@ dependencies = [
  "tempfile",
  "tray-icon",
  "url",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winit",
  "x11rb",
@@ -3607,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "snapkit-napi"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "napi",
  "napi-build",

@@ -335,6 +335,8 @@ struct Session {
     #[cfg(windows)]
     notification_window: Option<Arc<Window>>,
     #[cfg(windows)]
+    desktop_device: Arc<std::sync::Mutex<Option<platform::dxgi::DesktopDevice>>>,
+    #[cfg(windows)]
     waiting_gpu: Option<u64>,
 }
 
@@ -359,6 +361,15 @@ impl Session {
         {
             platform::privacy::install(&blank)?;
             self.notification_window = Some(blank.clone());
+            // 只预建设备，不创建桌面复制会话，不提前读屏。
+            if self.embedded
+                && let Ok(displays) = platform::layout(el)
+                && let [display] = displays.as_slice()
+            {
+                self.desktop_device = Arc::new(std::sync::Mutex::new(
+                    platform::dxgi::DesktopDevice::new(display),
+                ));
+            }
         }
         #[cfg(not(windows))]
         platform::privacy::install();
@@ -406,6 +417,13 @@ impl Session {
             rx
         });
         let displays = self.displays.clone();
+        #[cfg(windows)]
+        let desktop_device = match &self.owner {
+            Some(Owner::Embedded(job)) if job.recording.is_none() => {
+                Some(self.desktop_device.clone())
+            }
+            _ => None,
+        };
         #[cfg(target_os = "linux")]
         let recording = self.owner.as_ref().and_then(|owner| match owner {
             Owner::Embedded(j) => j
@@ -425,6 +443,18 @@ impl Session {
                         return source.preview(cursor, cancel).map(|image| vec![image]);
                     }
                     return platform::portal::capture(&trace, cancel).map(|image| vec![image]);
+                }
+                #[cfg(windows)]
+                if let (Some(device), [display]) = (desktop_device, displays.as_slice()) {
+                    trace.screen("dxgi_begin", 0);
+                    // 上次取消后采集线程可能仍在退出，不能并发使用立即上下文。
+                    if let Ok(mut device) = device.try_lock()
+                        && let Some(frame) = platform::dxgi::capture(&mut device, display)
+                    {
+                        trace.screen("dxgi_ready", 0);
+                        return Ok(vec![frame]);
+                    }
+                    trace.screen("dxgi_fallback", 0);
                 }
                 platform::capture(&displays, &trace)
             }))
@@ -1613,6 +1643,8 @@ fn run(initialized: Option<std::sync::mpsc::Sender<EventLoopProxy<Message>>>) ->
         had_focus: false,
         #[cfg(windows)]
         notification_window: None,
+        #[cfg(windows)]
+        desktop_device: Default::default(),
         #[cfg(windows)]
         waiting_gpu: None,
     };

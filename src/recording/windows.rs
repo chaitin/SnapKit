@@ -161,7 +161,7 @@ fn draw_cursor(image: &mut RgbaImage, origin: (i32, i32), r: Region) {
                     GdiFlush();
                 }
                 let dib = std::slice::from_raw_parts_mut(data.cast::<u8>(), 128 * 128 * 4);
-                for (n, p) in dib.chunks_exact_mut(4).enumerate() {
+                for (n, p) in dib.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     if let Some(dst) = image.get_pixel_mut_checked(
                         (x + (n % 128) as i32) as u32,
                         (y + (n / 128) as i32) as u32,

@@ -47,6 +47,9 @@ impl Renderer {
         let failed = Arc::new(AtomicBool::new(false));
         let error = failed.clone();
         let config = WgpuConfiguration {
+            // Windows 远程桌面上等待垂直同步会阻塞选区的鼠标事件处理。
+            #[cfg(windows)]
+            present_mode: wgpu::PresentMode::AutoNoVsync,
             desired_maximum_frame_latency: Some(1),
             on_surface_error: Arc::new(move |_| {
                 error.store(true, Ordering::Relaxed);
